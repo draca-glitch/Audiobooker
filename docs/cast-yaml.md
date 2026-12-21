@@ -206,8 +206,6 @@ parser:
 
 ```yaml
 output:
-  ffmpeg: ffmpeg           # or the path of a build with libfdk_aac
-  ffprobe: ffprobe
   profile: lc              # lc | he (HE-AAC v1, needs libfdk_aac)
   bitrate: 64k
   channels: 2              # 1 = mono
@@ -216,7 +214,7 @@ output:
 
 ### `kokoro.threads` and Kokoro's location
 
-`kokoro.threads: 4` caps the ONNX Runtime threads. A cast file shared between machines can leave `model` and `voices` out: `AUDIOBOOKER_KOKORO_MODEL` and `AUDIOBOOKER_KOKORO_VOICES` fill them in. The two files are the `kokoro-v1.0.onnx` and `voices-v1.0.bin` release assets of the kokoro-onnx project.
+`kokoro.threads: 4` caps the ONNX Runtime threads. `AUDIOBOOKER_KOKORO_MODEL` and `AUDIOBOOKER_KOKORO_VOICES`, when set on a machine, win over `model` and `voices` in the cast file, so one cast file works on machines that keep Kokoro in different places. The two files are the `kokoro-v1.0.onnx` and `voices-v1.0.bin` release assets of the kokoro-onnx project.
 
 ### `pronunciations_file`
 
@@ -232,7 +230,7 @@ A YAML mapping (or a file with a `pronunciations:` mapping) shared by several ca
 
 ```yaml
 chatterbox:
-  url: http://127.0.0.1:8391   # the worker; AUDIOBOOKER_CHATTERBOX_URL fills it in when left out
+  url: http://127.0.0.1:8391   # the worker; AUDIOBOOKER_CHATTERBOX_URL on a machine wins
   seed: 42                     # same seed, text and clip give the same audio
   max_chars: 300               # longer segments are split at sentence ends
   join_pause: 0.2              # seconds of silence between the pieces
@@ -252,3 +250,34 @@ Per cast member: `chatterbox_voice` is the file name of a reference clip in the 
 
 Scales every segment so its spoken parts sit at this level (RMS in dBFS, for example `-23`), with a 0.95 peak ceiling. Use it when a book mixes engines. Left out, levels are untouched.
 
+### `verify`
+
+```yaml
+verify:
+  enabled: false            # transcribe each Chatterbox piece and compare with the text
+  whisper_model: null       # path of a whisper.cpp model; AUDIOBOOKER_WHISPER_MODEL on a machine wins
+  threads: 4
+  threshold: 0.85           # a take passes from this similarity
+  extra_seeds: [7, 99, 1234]
+  tags_in_context: false    # read lower-case tags after dialogue in context, then cut
+  tag_threshold: 0.9
+  heard_as: {}              # Whisper's spelling of a name -> the book's
+```
+
+See [engines.md](engines.md).
+
+### Programs come from the machine, not the cast file (0.6.0)
+
+`output.ffmpeg` and `output.ffprobe` are no longer read from the cast file (a warning says so when they are present). Audiobooker runs `ffmpeg`, `ffprobe` and `whisper-cli` from the PATH unless this machine says otherwise:
+
+| Variable | Program |
+|---|---|
+| `AUDIOBOOKER_FFMPEG` | ffmpeg, for example a build with libfdk_aac for HE-AAC |
+| `AUDIOBOOKER_FFPROBE` | ffprobe |
+| `AUDIOBOOKER_WHISPER_BIN` | whisper.cpp's `whisper-cli`, for `verify` |
+
+`--ffmpeg PATH` on the command line still wins. The same goes for paths: `AUDIOBOOKER_KOKORO_MODEL`, `AUDIOBOOKER_KOKORO_VOICES`, `AUDIOBOOKER_WHISPER_MODEL` and `AUDIOBOOKER_CHATTERBOX_URL`, when set on a machine, win over what the cast file says. Two reasons: a cast file may come from someone else and should not choose which program starts, and one cast file has to work on Linux and Windows, where the paths differ.
+
+A bare program name is looked up on the PATH only, never in the current directory, and a cast file may not point `kokoro.model`, `kokoro.voices` or `verify.whisper_model` at a network path (`//host/...`).
+
+Linux: `export AUDIOBOOKER_FFMPEG=/usr/local/bin/ffmpeg-nonfree`. Windows (PowerShell): `setx AUDIOBOOKER_FFMPEG "C:\tools\ffmpeg\bin\ffmpeg.exe"`, then open a new terminal.

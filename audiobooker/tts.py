@@ -191,13 +191,16 @@ class ChatterboxEngine:
             )
         return entry["sha256"]
 
-    def _synth_piece(self, text: str, voice: str, speed: float = 1.0) -> tuple[np.ndarray, int]:
+    def synth_piece(self, text: str, voice: str, speed: float = 1.0,
+                    seed: int | None = None) -> tuple[np.ndarray, int]:
+        """One request to the worker, no splitting. seed defaults to the engine's."""
+        seed = self.seed if seed is None else int(seed)
         import soundfile as sf
 
         def _call() -> bytes:
             resp = httpx.post(
                 f"{self.url}/synth",
-                json={"text": text, "voice": voice, "seed": self.seed, "speed": speed},
+                json={"text": text, "voice": voice, "seed": seed, "speed": speed},
                 headers=self._headers,
                 timeout=httpx.Timeout(connect=15.0, read=self.timeout, write=15.0, pool=15.0),
             )
@@ -230,7 +233,7 @@ class ChatterboxEngine:
         out: list[np.ndarray] = []
         sr = 24000
         for n, piece in enumerate(pieces):
-            samples, sr = self._synth_piece(piece, voice, speed)
+            samples, sr = self.synth_piece(piece, voice, speed)
             if n:
                 out.append(np.zeros(int(sr * self.join_pause), dtype=np.float32))
             out.append(samples)

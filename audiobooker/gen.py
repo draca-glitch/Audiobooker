@@ -27,10 +27,13 @@ import soundfile as sf
 
 from audiobooker import __version__
 from audiobooker.api import LLMClient
-from audiobooker.config import CastConfig, load_cast
+from urllib.parse import urlparse
+
+from audiobooker.config import CastConfig, find_program, load_cast
 from audiobooker.effects import EffectRegistry, level_speech, resample
 from audiobooker.parser import parse_chapter
-from audiobooker.text import fix_pronunciation, pick_gap
+from audiobooker.verify import Verifier, Whisper, last_sentence, split_tag
+from audiobooker.text import fix_pronunciation, pick_gap, split_for_tts
 from audiobooker.tts import (
     ChatterboxEngine,
     ElevenLabsEngine,
@@ -158,8 +161,8 @@ def encoder_problem(output: dict[str, Any]) -> str | None:
     codec = "libfdk_aac" if profile == "he" else output.get("codec", "aac")
     if not _has_encoder(ffmpeg, codec):
         hint = " HE-AAC needs an ffmpeg built with libfdk_aac." if profile == "he" else ""
-        return (f"{ffmpeg} has no {codec} encoder.{hint} Point --ffmpeg (or output.ffmpeg "
-                f"in the cast file) at a build that has it.")
+        return (f"{ffmpeg} has no {codec} encoder.{hint} Point --ffmpeg (or AUDIOBOOKER_FFMPEG "
+                f"on this machine) at a build that has it.")
     return None
 
 
@@ -230,8 +233,17 @@ def _hybrid_engine(seg: dict[str, Any], cfg: CastConfig) -> str:
     return "elevenlabs"
 
 
+def _verify_seeds(cfg: CastConfig) -> list[int]:
+    seeds = [int(cfg.chatterbox["seed"])]
+    for s in cfg.verify.get("extra_seeds") or []:
+        if int(s) not in seeds:
+            seeds.append(int(s))
+    return seeds
+
+
 def _plan_segment(seg: dict[str, Any], cfg: CastConfig, engine: str,
-                  chatterbox: ChatterboxEngine | None = None) -> dict[str, Any]:
+                  chatterbox: ChatterboxEngine | None = None,
+                  prev_seg: dict[str, Any] | None = None) -> dict[str, Any]:
     """Decide how one segment should be rendered.
 
     Returns a dict capturing engine + all its inputs so it can be hashed
@@ -262,6 +274,20 @@ def _plan_segment(seg: dict[str, Any], cfg: CastConfig, engine: str,
             speed = cfg.resolve_speed(seg)
             if abs(speed - 1.0) > 1e-6 and chatterbox.has_speed():
                 plan["speed"] = speed
+        if cfg.verify.get("enabled"):
+            # Part of the cache key: switching the check on renders again.
+            plan["verify"] = [float(cfg.verify["threshold"]), _verify_seeds(cfg)]
+            text = (seg.get("text") or "").lstrip()
+            if (
+                cfg.verify.get("tags_in_context")
+                and seg.get("type") == "narration"
+                and prev_seg is not None and prev_seg.get("type") == "dialogue"
+                and text[:1].islower()
+            ):
+                lead = last_sentence(prev_seg.get("text") or "")
+                if lead:
+                    plan["context"] = lead
+                    plan["tag_threshold"] = float(cfg.verify["tag_threshold"])
     elif active == "elevenlabs":
         plan["voice_id"] = cfg.resolve_voice(seg, "elevenlabs")
         base = cfg.resolve_elevenlabs_settings(seg)
@@ -312,6 +338,7 @@ def _render_one(
     kokoro_lock: threading.Lock,
     target_sr: int,
     chatterbox: ChatterboxEngine | None = None,
+    verifier: Verifier | None = None,
 ) -> tuple[np.ndarray, int]:
     """Synthesize one segment and return (samples, target_sr).
 
@@ -337,7 +364,10 @@ def _render_one(
         assert chatterbox is not None
         # One model on one GPU: calls go to the worker one at a time.
         with kokoro_lock:
-            samples, sr = chatterbox.synth(tts_text, plan["voice"], plan.get("speed", 1.0))
+            if verifier is not None and plan.get("verify"):
+                samples, sr = _chatterbox_checked(text, plan, pronunciations, chatterbox, verifier)
+            else:
+                samples, sr = chatterbox.synth(tts_text, plan["voice"], plan.get("speed", 1.0))
     else:
         assert el_engine is not None
         samples, sr = el_engine.synth(tts_text, plan["voice_id"], plan["settings"])
@@ -346,6 +376,78 @@ def _render_one(
         samples = level_speech(samples, plan["level_dbfs"], sr)
     samples = resample(samples, sr, target_sr)
     return samples, target_sr
+
+
+def _chatterbox_checked(text: str, plan: dict[str, Any], pronunciations: dict[str, str],
+                        chatterbox: ChatterboxEngine, verifier: Verifier) -> tuple[np.ndarray, int]:
+    """A Chatterbox segment with every piece checked against its text.
+
+    The pieces are cut from the text as written, so the transcript is compared
+    with what the book says and not with a respelling made for the engine.
+    """
+    voice, speed = plan["voice"], plan.get("speed", 1.0)
+
+    def synth(piece: str, seed: int) -> tuple[np.ndarray, int]:
+        return chatterbox.synth_piece(fix_pronunciation(piece, pronunciations), voice, speed, seed)
+
+    parts: list[np.ndarray] = []
+    sr = 24000
+    rest = text
+    if plan.get("context"):
+        tag, after = split_tag(text)
+        got = verifier.tag_in_context(plan["context"], tag, synth)
+        if got is not None:
+            parts.append(got[0])
+            sr = got[1]
+            rest = after
+    for piece in split_for_tts(rest, chatterbox.max_chars):
+        samples, sr = verifier.best_take(piece, synth)
+        if parts:
+            parts.append(np.zeros(int(sr * chatterbox.join_pause), dtype=np.float32))
+        parts.append(samples)
+    return np.concatenate(parts), sr
+
+
+def make_verifier(cfg: CastConfig, engine: str) -> Verifier | None:
+    """The Whisper check, when the cast file switches it on and Chatterbox is in use."""
+    if not cfg.verify.get("enabled") or make_chatterbox(cfg, engine) is None:
+        return None
+    model = cfg.verify.get("whisper_model")
+    if not model or not Path(model).is_file():
+        raise RuntimeError(
+            "verify is enabled but verify.whisper_model does not point at a whisper.cpp "
+            f"model file (got {model!r}); set it or AUDIOBOOKER_WHISPER_MODEL"
+        )
+    # The program to run comes from this machine's environment, never from the
+    # cast file: a cast file may come from someone else.
+    binary = find_program(os.environ.get("AUDIOBOOKER_WHISPER_BIN") or "whisper-cli")
+    whisper = Whisper(binary, model, threads=int(cfg.verify["threads"]))
+    v = Verifier(whisper, _verify_seeds(cfg), threshold=float(cfg.verify["threshold"]),
+                 tag_threshold=float(cfg.verify["tag_threshold"]),
+                 heard_as=cfg.verify.get("heard_as") or {})
+    return v
+
+
+def _write_verify_report(seg_dir: Path, verifier: Verifier) -> None:
+    """Merge this run's checks into seg_dir/verify-report.json and print the count."""
+    path = seg_dir / "verify-report.json"
+    old: list[dict[str, Any]] = []
+    if path.exists():
+        try:
+            old = json.loads(path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            old = []
+    seen = {(e["kind"], e["text"]) for e in verifier.log}
+    merged = [e for e in old if (e.get("kind"), e.get("text")) not in seen] + verifier.log
+    path.write_text(json.dumps(merged, indent=1, ensure_ascii=False), encoding="utf-8")
+    s = verifier.summary()
+    print(f"  Verify: {s['pieces']} pieces checked, {s['retried']} fixed by another seed, "
+          f"{s['unresolved']} still differ; tags read in context: {s['tags_in_context']}, "
+          f"rendered alone: {s['tags_plain']}. Report: {path}")
+    for e in verifier.log:
+        if e["kind"] == "piece" and not e["passed"]:
+            print(f"    differs ({e['score']}): {e['text'][:70]!r} heard {e['heard'][:70]!r}")
+    verifier.log.clear()
 
 
 def render_segments(
@@ -361,6 +463,7 @@ def render_segments(
     workers: int = 1,
     before_segment: Any = None,
     chatterbox: ChatterboxEngine | None = None,
+    verifier: Verifier | None = None,
 ) -> list[str]:
     """Render all segments to seg_dir/NNNN.wav, return their paths in order.
 
@@ -390,9 +493,9 @@ def render_segments(
         if not text.strip():
             skipped_empty += 1
             continue
-        plan = _plan_segment(seg, cfg, engine, chatterbox)
-
         prev_seg = segments[i - 1] if i > 0 else None
+        plan = _plan_segment(seg, cfg, engine, chatterbox, prev_seg)
+
         next_seg = segments[i + 1] if i < n - 1 else None
         gap_duration = pick_gap(seg, next_seg, prev_seg, cfg.gaps)
         # A scene break after this segment (set by the parser).
@@ -466,7 +569,7 @@ def render_segments(
 
         samples, sr = _render_one(
             seg["text"], plan, cfg, kokoro, el_engine, effects,
-            kokoro_lock, target_sr, chatterbox,
+            kokoro_lock, target_sr, chatterbox, verifier,
         )
         # All segments now share target_sr (resampled in _render_one). Gap
         # is sized from that same rate, so ffmpeg concat stays consistent.
@@ -522,6 +625,9 @@ def render_segments(
             f"Rerun to retry (cached segments are reused)."
         )
 
+    if verifier is not None and verifier.log:
+        _write_verify_report(seg_dir, verifier)
+
     if engine == "hybrid":
         print(
             f"  Kokoro: {stats['kokoro_chars']} chars | "
@@ -565,11 +671,21 @@ def make_chatterbox(cfg: CastConfig, engine: str) -> ChatterboxEngine | None:
     if engine != "chatterbox" and not (engine == "hybrid" and cfg.uses_engine("chatterbox")):
         return None
     cb = cfg.chatterbox
+    # Kept out of the cast file, like the other secrets.
+    token = os.environ.get("AUDIOBOOKER_CHATTERBOX_TOKEN") or None
+    host = (urlparse(cb["url"]).hostname or "").lower()
+    chosen_here = os.environ.get("AUDIOBOOKER_CHATTERBOX_URL") == cb["url"]
+    if token and not chosen_here and host not in ("127.0.0.1", "localhost", "::1"):
+        # The address came from the cast file, which may be someone else's:
+        # the token would go to whatever host it names.
+        raise RuntimeError(
+            f"chatterbox.url in the cast file points at {host or cb['url']!r} and "
+            "AUDIOBOOKER_CHATTERBOX_TOKEN is set. Set AUDIOBOOKER_CHATTERBOX_URL on this "
+            "machine to that address if the token should be sent there."
+        )
     return ChatterboxEngine(
         cb["url"], seed=int(cb["seed"]), max_chars=int(cb["max_chars"]),
-        join_pause=float(cb["join_pause"]), timeout=float(cb["timeout"]),
-        # Kept out of the cast file, like the other secrets.
-        token=os.environ.get("AUDIOBOOKER_CHATTERBOX_TOKEN") or None,
+        join_pause=float(cb["join_pause"]), timeout=float(cb["timeout"]), token=token,
     )
 
 
@@ -587,6 +703,7 @@ def render_chapter_audio(
     workers: int = 1,
     before_segment: Any = None,
     chatterbox: ChatterboxEngine | None = None,
+    verifier: Verifier | None = None,
 ) -> None:
     """Segments to one audio file: render, concatenate, encode.
 
@@ -598,7 +715,7 @@ def render_chapter_audio(
     wav_paths = render_segments(
         segments, seg_dir, cfg, engine, kokoro, el_engine, effects,
         force=force, workers=workers, before_segment=before_segment,
-        chatterbox=chatterbox,
+        chatterbox=chatterbox, verifier=verifier,
     )
     output_path.parent.mkdir(parents=True, exist_ok=True)
     wav_output = output_path.with_name(output_path.name + ".concat.wav")
@@ -646,7 +763,7 @@ def apply_output_args(cfg: CastConfig, args: argparse.Namespace) -> None:
     if getattr(args, "channels", None):
         cfg.output["channels"] = args.channels
     if getattr(args, "ffmpeg", None):
-        cfg.output["ffmpeg"] = args.ffmpeg
+        cfg.output["ffmpeg"] = find_program(args.ffmpeg)
 
 
 def _validate_output_extension(output: Path, fmt: str) -> None:
@@ -791,6 +908,7 @@ def main():
         render_chapter_audio(
             segments, cfg, args.engine, seg_dir, output_path, kokoro, el_engine,
             fmt=args.format, force=args.force, workers=workers, chatterbox=chatterbox,
+            verifier=make_verifier(cfg, args.engine),
         )
     except RuntimeError as e:
         print(f"ERROR: {e}", file=sys.stderr)

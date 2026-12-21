@@ -11,6 +11,8 @@ A minimal cast.yaml only needs a `cast` table with at least one entry named
 from __future__ import annotations
 
 import os
+import shutil
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -105,6 +107,26 @@ DEFAULT_CHATTERBOX = {
     "kokoro_clips": None,
 }
 
+DEFAULT_VERIFY = {
+    # Transcribe every Chatterbox piece with Whisper, compare with the text,
+    # and render again with another seed when they differ too much.
+    "enabled": False,
+    # Path of a whisper.cpp model; AUDIOBOOKER_WHISPER_MODEL fills it in.
+    "whisper_model": None,
+    "threads": 4,
+    # A take passes from this similarity (0..1, letters only).
+    "threshold": 0.85,
+    # Seeds tried after chatterbox.seed, in order.
+    "extra_seeds": [7, 99, 1234],
+    # Read a lower-case narration tag that follows dialogue together with the
+    # end of that dialogue, and cut the tag out.
+    "tags_in_context": False,
+    "tag_threshold": 0.9,
+    # What Whisper writes for a name -> the name in the book, for example
+    # {"Tesa": "Tessa", "Tezza": "Tessa"}. Applied to the transcript only.
+    "heard_as": {},
+}
+
 DEFAULT_FEATURES = {
     "hud_brackets": False,
     "entity_italics": False,
@@ -153,6 +175,7 @@ class CastConfig:
     chatterbox: dict[str, Any] = field(default_factory=lambda: dict(DEFAULT_CHATTERBOX))
     features: dict[str, bool] = field(default_factory=lambda: dict(DEFAULT_FEATURES))
     parser: dict[str, Any] = field(default_factory=lambda: dict(DEFAULT_PARSER))
+    verify: dict[str, Any] = field(default_factory=lambda: dict(DEFAULT_VERIFY))
     output: dict[str, Any] = field(default_factory=lambda: dict(DEFAULT_OUTPUT))
     output_dir: str = DEFAULT_OUTPUT_DIR
     sample_rate: int = DEFAULT_SAMPLE_RATE
@@ -326,6 +349,35 @@ def _merge(default: dict, override: dict | None) -> dict:
     return out
 
 
+def find_program(name: str) -> str:
+    """Absolute path of a program this machine names (environment, --ffmpeg, or
+    a bare name looked up on the PATH).
+
+    A bare name is searched in the absolute directories of the PATH only, never
+    in the current directory (which Windows, and a PATH holding "." or an empty
+    entry, would search first: a file planted next to a book would run). The
+    result is always absolute; a program that is not found gets a path that
+    cannot start, so the caller's "not found" handling applies.
+    """
+    if os.path.dirname(name):
+        return os.path.abspath(name)
+    for folder in os.environ.get("PATH", "").split(os.pathsep):
+        if folder and os.path.isabs(folder):
+            found = shutil.which(os.path.join(folder, name))
+            if found:
+                return os.path.abspath(found)
+    return os.path.join(os.path.abspath(os.sep), "program-not-on-PATH", name)
+
+
+def _local_path(value: Any, key: str, source: Any) -> Any:
+    """Refuse a network or device path from a cast file: merely checking that
+    such a file exists makes Windows sign in to that host."""
+    # Windows takes either slash, also mixed, so compare after normalising.
+    if isinstance(value, str) and value.replace("\\", "/").startswith(("//", "/??/")):
+        raise ValueError(f"{source}: {key} must be a path on this machine, not {value!r}")
+    return value
+
+
 def load_cast(path: str | Path) -> CastConfig:
     """Load and validate a cast.yaml file."""
     p = Path(path)
@@ -339,36 +391,57 @@ def load_cast(path: str | Path) -> CastConfig:
 
     # Engine defaults
     defaults = data.get("engine_defaults", {}) or {}
-    cfg.output_dir = defaults.get("output_dir", DEFAULT_OUTPUT_DIR)
+    cfg.output_dir = _local_path(
+        defaults.get("output_dir", DEFAULT_OUTPUT_DIR), "engine_defaults.output_dir", p)
     cfg.sample_rate = int(defaults.get("sample_rate", DEFAULT_SAMPLE_RATE))
 
     cfg.llm = _merge(DEFAULT_LLM, defaults.get("llm"))
     if os.environ.get("AUDIOBOOKER_LLM_MODEL"):
         cfg.llm["model"] = os.environ["AUDIOBOOKER_LLM_MODEL"]
     cfg.parser = _merge(DEFAULT_PARSER, data.get("parser"))
+    verify_env = {}
+    if os.environ.get("AUDIOBOOKER_WHISPER_MODEL"):
+        verify_env["whisper_model"] = os.environ["AUDIOBOOKER_WHISPER_MODEL"]
+    cfg.verify = _merge(_merge(DEFAULT_VERIFY, data.get("verify")), verify_env)
     cfg.output = _merge(DEFAULT_OUTPUT, data.get("output"))
-    # A cast file shared between machines should not pin Kokoro's location:
-    # the environment fills in what the file leaves out.
+    # Which programs run is decided on this machine (environment, --ffmpeg,
+    # PATH), never by the cast file: a cast file may come from someone else,
+    # and the same file has to work on Linux and on Windows.
+    ignored = [k for k in ("ffmpeg", "ffprobe") if k in (data.get("output") or {})]
+    if ignored:
+        print(
+            f"WARNING: {p}: output.{' and output.'.join(ignored)} in the cast file "
+            f"{'is' if len(ignored) == 1 else 'are'} no longer read. Set "
+            "AUDIOBOOKER_FFMPEG / AUDIOBOOKER_FFPROBE on this machine, or pass --ffmpeg.",
+            file=sys.stderr,
+        )
+    cfg.output["ffmpeg"] = find_program(os.environ.get("AUDIOBOOKER_FFMPEG") or "ffmpeg")
+    cfg.output["ffprobe"] = find_program(os.environ.get("AUDIOBOOKER_FFPROBE") or "ffprobe")
+    _local_path((data.get("verify") or {}).get("whisper_model"), "verify.whisper_model", p)
+    for key in ("model", "voices"):
+        _local_path((data.get("kokoro") or {}).get(key), f"kokoro.{key}", p)
+    # Where Kokoro lives is a fact about this machine: the environment wins
+    # over the cast file, so one cast file works on every machine.
     kokoro_env = {}
     if os.environ.get("AUDIOBOOKER_KOKORO_MODEL"):
         kokoro_env["model"] = os.environ["AUDIOBOOKER_KOKORO_MODEL"]
     if os.environ.get("AUDIOBOOKER_KOKORO_VOICES"):
         kokoro_env["voices"] = os.environ["AUDIOBOOKER_KOKORO_VOICES"]
-    cfg.kokoro = _merge(_merge(DEFAULT_KOKORO, kokoro_env), data.get("kokoro"))
+    cfg.kokoro = _merge(_merge(DEFAULT_KOKORO, data.get("kokoro")), kokoro_env)
     cfg.elevenlabs = _merge(DEFAULT_ELEVENLABS, data.get("elevenlabs"))
     # Like Kokoro's paths: the worker address differs per machine, so the
-    # environment fills in what the cast file leaves out.
+    # environment wins over the cast file.
     chatterbox_env = {}
     if os.environ.get("AUDIOBOOKER_CHATTERBOX_URL"):
         chatterbox_env["url"] = os.environ["AUDIOBOOKER_CHATTERBOX_URL"]
-    cfg.chatterbox = _merge(_merge(DEFAULT_CHATTERBOX, chatterbox_env), data.get("chatterbox"))
+    cfg.chatterbox = _merge(_merge(DEFAULT_CHATTERBOX, data.get("chatterbox")), chatterbox_env)
     cfg.chatterbox["pronunciations"] = dict(cfg.chatterbox.get("pronunciations") or {})
     cfg.features = _merge(DEFAULT_FEATURES, data.get("features"))
     cfg.gaps = _merge(DEFAULT_GAPS, data.get("gaps"))
     # A lexicon file shared by every book of a series, merged under the
     # cast file's own pronunciations (the cast file wins on a clash).
     cfg.pronunciations = {}
-    lexicon = data.get("pronunciations_file")
+    lexicon = _local_path(data.get("pronunciations_file"), "pronunciations_file", p)
     if lexicon:
         lex_path = Path(lexicon)
         if not lex_path.is_absolute():

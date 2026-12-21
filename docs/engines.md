@@ -48,7 +48,7 @@ Start the worker with Chatterbox's interpreter, on the machine with the GPU:
 /path/to/chatterbox/venv/bin/python chatterbox_worker.py --voices-dir voices/
 ```
 
-`chatterbox_worker.py` is one self-contained file in the `audiobooker` package folder; copy it to the GPU machine. It listens on `127.0.0.1:8391`, answers only requests addressed to a loopback host name and refuses requests from web pages. Binding it to another address requires a token (`--token` or `AUDIOBOOKER_CHATTERBOX_TOKEN`, the same variable on the audiobooker side). From another machine, reach it through an SSH tunnel (`ssh -L 8391:127.0.0.1:8391 gpu-host`) and leave `chatterbox.url` at its default, or set `AUDIOBOOKER_CHATTERBOX_URL`.
+`chatterbox_worker.py` is one self-contained file in the `audiobooker` package folder; copy it to the GPU machine. It listens on `127.0.0.1:8391`, answers only requests addressed to a loopback host name and refuses requests from web pages. Binding it to another address requires a token (`--token` or `AUDIOBOOKER_CHATTERBOX_TOKEN`, the same variable on the audiobooker side). From another machine, reach it through an SSH tunnel (`ssh -L 8391:127.0.0.1:8391 gpu-host`) and leave `chatterbox.url` at its default, or set `AUDIOBOOKER_CHATTERBOX_URL`. The token is only sent to a loopback address or to the address in `AUDIOBOOKER_CHATTERBOX_URL`; with a token set, a non-loopback `chatterbox.url` from the cast file is refused.
 
 A voice is the file name of a clip in the worker's voices folder:
 
@@ -56,7 +56,7 @@ A voice is the file name of a clip in the worker's voices folder:
 cast:
   narrator:
     chatterbox_voice: narrator.wav
-  Mera:
+  Tessa:
     chatterbox_voice: mera.wav
 ```
 
@@ -75,6 +75,22 @@ What to know:
 - Upstream is retired (no longer maintained since August 2026). Pin the package version and keep a copy of the weights.
 - The model marks its output with an inaudible watermark.
 
+### Checking the audio against the text (`verify`)
+
+Chatterbox samples, and a take can say something other than the text with no error: a phrase twice in a list of short items, a short line replaced by words from the reference clip, a dropped ending. The length looks right, so only a transcript shows it. With `verify.enabled: true` every Chatterbox piece is transcribed with whisper.cpp and compared with the book's text (letters only, numbers spelled out). Below `threshold` (0.85) it is rendered again with the next seed (`chatterbox.seed`, then `extra_seeds`). When no take passes, the closest one is kept and listed: a low score is sometimes only Whisper mishearing a name or a one-second line.
+
+```yaml
+verify:
+  enabled: true
+  whisper_model: /path/to/ggml-large-v3-turbo.bin   # or AUDIOBOOKER_WHISPER_MODEL
+  heard_as: {Tesa: Tessa, Tezza: Tessa}               # Whisper's spelling -> the book's
+  tags_in_context: true
+```
+
+Whisper runs on the machine that runs audiobooker, not on the worker's. The program is `whisper-cli` from the PATH, or `AUDIOBOOKER_WHISPER_BIN`; the cast file cannot name it. Each chapter's render folder gets a `verify-report.json` (text, what was heard, score, seed, takes), and the run prints the pieces that still differ. Listen to those.
+
+`tags_in_context` is for a narration tag that starts in lower case right after dialogue ("he whispered."), which sounds odd rendered alone. The narrator reads the last sentence of the dialogue plus the tag as one text, the tag is cut out at the quietest point before its first word, and the cut is checked at `tag_threshold` (0.9) because a cut can lose words. When no take gives a clean cut, the tag is rendered alone as before. Tags that start with a name ("Tessa muttered.") are left as they are. The check covers the words, not how natural the cut sounds.
+
 ### Chatterbox in `--engine hybrid`
 
 Hybrid sends each character to the best engine it has a voice for: `elevenlabs_voice`, then `chatterbox_voice`, then `kokoro_voice`. Narration, HUD and Entity lines stay on Kokoro. A cast entry can override that with `engine`:
@@ -87,7 +103,7 @@ cast:
     kokoro_voice: am_michael
     chatterbox_voice: michael.wav
     engine: chatterbox     # move the narrator too; leave out to keep Kokoro
-  Mera:
+  Tessa:
     kokoro_voice: af_bella
     chatterbox_voice: mera.wav
 ```

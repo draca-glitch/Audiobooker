@@ -51,6 +51,7 @@ from audiobooker.gen import (
     apply_output_args,
     encoder_problem,
     make_chatterbox,
+    make_verifier,
     make_engines,
     make_llm_client,
     parse_with_cast,
@@ -294,10 +295,11 @@ def run(args: argparse.Namespace) -> int:
     if args.nice:
         try:
             os.nice(19)
-        except OSError:
+        except (OSError, AttributeError):  # no os.nice on Windows
             pass
-        if shutil.which("ionice"):
-            subprocess.run(["ionice", "-c3", "-p", str(os.getpid())], capture_output=True)
+        ionice = shutil.which("ionice") if os.name == "posix" else None
+        if ionice:
+            subprocess.run([ionice, "-c3", "-p", str(os.getpid())], capture_output=True)
         log("Running at the lowest CPU and disk priority")
 
     # 1. Ingest
@@ -526,6 +528,7 @@ def run(args: argparse.Namespace) -> int:
     render_failed: dict[int, str] = {}
     if todo:
         kokoro, el_engine = make_engines(cfg, args.engine, threads=args.threads)
+        verifier = make_verifier(cfg, args.engine)
         workers = 4 if args.engine in ("elevenlabs", "hybrid") else 1
         pause_file = workdir / "PAUSE"
         started = time.time()
@@ -551,7 +554,7 @@ def run(args: argparse.Namespace) -> int:
                 render_chapter_audio(
                     parsed[n], cfg, args.engine, workdir / "render" / f"{n:03d}", out,
                     kokoro, el_engine, workers=workers, before_segment=before_segment,
-                    chatterbox=chatterbox,
+                    chatterbox=chatterbox, verifier=verifier,
                 )
             except Exception as e:  # noqa: BLE001
                 render_failed[n] = f"{e.__class__.__name__}: {e}"
