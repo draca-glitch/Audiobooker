@@ -11,7 +11,10 @@ the GPU:
 Endpoints:
     GET  /health   model, package version, device, sample rate
     GET  /voices   reference clips in the voices folder, with their SHA-256
-    POST /synth    {"text": ..., "voice": "mera.wav", "seed": 42} -> audio/wav
+    POST /synth    {"text": ..., "voice": "mera.wav", "seed": 42, "speed": 1.0} -> audio/wav
+
+With the eastblue fork of Chatterbox installed, `speed` is applied and a piece
+the model cut short is answered with 422. Upstream 0.1.7 ignores speed.
 
 A voice is a reference clip (longer than 5 seconds) in the voices folder,
 named by its file name. The default bind address is 127.0.0.1: reach a worker
@@ -94,6 +97,10 @@ def wav_bytes(samples: list[float], sample_rate: int) -> bytes:
     return buf.getvalue()
 
 
+class CutOff(RuntimeError):
+    """The model stopped before the text was finished."""
+
+
 class Synth:
     """The loaded model plus one prepared voice per reference clip."""
 
@@ -103,6 +110,17 @@ class Synth:
         self._model = None
         self._conds: dict[tuple[str, str], object] = {}
         self._lock = threading.Lock()
+        self._extras: frozenset[str] | None = None
+
+    def extras(self) -> frozenset[str]:
+        """Arguments the installed generate() takes beyond upstream 0.1.7.
+        The eastblue fork adds speed and on_truncation; upstream has neither."""
+        if self._extras is None:
+            import inspect
+
+            params = inspect.signature(self.load().generate).parameters
+            self._extras = frozenset({"speed", "on_truncation"} & set(params))
+        return self._extras
 
     def load(self):
         if self._model is None:
@@ -128,10 +146,14 @@ class Synth:
             "version": self.package_version(),
             "device": self.device,
             "sample_rate": int(model.sr),
+            "speed": "speed" in self.extras(),
         }
 
-    def synth(self, text: str, voice: str, seed: int) -> tuple[bytes, str]:
-        """Render text in a voice. Returns (WAV bytes, SHA-256 of the clip)."""
+    def synth(self, text: str, voice: str, seed: int, speed: float = 1.0) -> tuple[bytes, str]:
+        """Render text in a voice. Returns (WAV bytes, SHA-256 of the clip).
+
+        Raises CutOff when the model reports that it stopped before the end of
+        the text (fork only; upstream cannot tell)."""
         import torch
 
         clip = resolve_voice(self.voices_dir, voice)
@@ -151,7 +173,17 @@ class Synth:
                 torch.manual_seed(int(seed))
                 if self.device.startswith("cuda"):
                     torch.cuda.manual_seed_all(int(seed))
-                audio = model.generate(text)
+                kwargs: dict[str, object] = {}
+                if "speed" in self.extras():
+                    kwargs["speed"] = float(speed)
+                if "on_truncation" in self.extras():
+                    kwargs["on_truncation"] = "raise"
+                try:
+                    audio = model.generate(text, **kwargs)
+                except RuntimeError as e:
+                    if "cut off" in str(e):
+                        raise CutOff(str(e)) from e
+                    raise
                 samples = audio.squeeze().detach().cpu().float().tolist()
             sr = int(model.sr)
         return wav_bytes(limit_peak(samples), sr), sha
@@ -234,13 +266,20 @@ def make_handler(synth: Synth, allowed_hosts: frozenset[str] = LOOPBACK_HOSTS,
                     raise ValueError(f"text longer than {MAX_TEXT_CHARS} characters")
                 voice = str(req.get("voice") or "")
                 seed = int(req.get("seed", 42))
+                speed = float(req.get("speed", 1.0))
+                if not 0.5 <= speed <= 2.0:
+                    raise ValueError("speed must be between 0.5 and 2.0")
                 # Checked before the model is touched, so a bad name is a 4xx.
                 resolve_voice(synth.voices_dir, voice)
             except (ValueError, FileNotFoundError, json.JSONDecodeError) as e:
                 self._json(400, {"error": str(e)})
                 return
             try:
-                body, sha = synth.synth(text, voice, seed)
+                body, sha = synth.synth(text, voice, seed, speed)
+            except CutOff as e:
+                # Not a server fault and not worth a retry: same seed, same result.
+                self._json(422, {"error": str(e)})
+                return
             except Exception as e:  # noqa: BLE001
                 self._json(500, {"error": f"{e.__class__.__name__}: {e}"})
                 return

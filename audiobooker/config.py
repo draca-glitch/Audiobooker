@@ -99,6 +99,10 @@ DEFAULT_CHATTERBOX = {
     "timeout": 300,
     # Respellings for this engine, laid over the shared `pronunciations`.
     "pronunciations": {},
+    # A cast entry with a kokoro_voice and no chatterbox_voice gets this clip
+    # name, for example "{voice}.wav": a Kokoro voice cloned from a clip of
+    # itself keeps the familiar voice. None turns it off.
+    "kokoro_clips": None,
 }
 
 DEFAULT_FEATURES = {
@@ -403,6 +407,11 @@ def load_cast(path: str | Path) -> CastConfig:
 
     if "narrator" not in cfg.cast:
         raise ValueError(f"{p}: cast.yaml must define a 'narrator' entry")
+    clips = cfg.chatterbox.get("kokoro_clips")
+    if clips:
+        for member in cfg.cast.values():
+            if member.kokoro_voice and not member.chatterbox_voice:
+                member.chatterbox_voice = str(clips).format(voice=member.kokoro_voice)
     for name, member in cfg.cast.items():
         if member.engine is not None and member.engine not in VOICE_ATTR:
             raise ValueError(

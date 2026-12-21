@@ -64,8 +64,10 @@ A character without `chatterbox_voice` falls back by gender, then to the narrato
 
 What to know:
 
-- **No speed control.** The cast file's `speed` is ignored on Chatterbox segments, with a note.
-- **Long segments are split** at sentence ends (`chatterbox.max_chars`, 300) and joined with a short pause. The model stops after a fixed generation length and would otherwise cut a long segment off silently. Audio that is far too short for its text fails the segment, it is never written.
+- **Speed needs the fork.** Upstream Chatterbox has no speed control: the cast file's `speed` is ignored on its segments, with a note. With the eastblue fork in the worker's environment, `speed` is applied (pitch kept) and is part of the cache key.
+- **Long segments are split** at sentence ends (`chatterbox.max_chars`, 300) and joined with a short pause. The model ends its own speech after about 36 seconds whatever the text is: measured, 850 characters in one request lost their tail and 2500 characters came back as one second of audio, without an error. Audio that is far too short for its text fails the segment, it is never written. The fork also reports a piece it cut short, which fails the segment the same way.
+- **Kokoro voices as clones.** `chatterbox.kokoro_clips: "{voice}.wav"` gives every cast entry that has a `kokoro_voice` and no `chatterbox_voice` the clip of that name: a Kokoro voice cloned from a 10 to 15 second clip of itself keeps the voice and gains Chatterbox's delivery.
+- **Staying on Kokoro.** A cast entry with `engine: kokoro` is rendered by Kokoro in a Chatterbox render too (for example a HUD voice with a robot effect).
 - **Repeatable.** `chatterbox.seed` fixes the sampling. The cache key holds the SHA-256 of the reference clip, the seed and the model version, so a new clip under an old file name renders again.
 - **Pronunciations** written for Kokoro may read differently here. `chatterbox.pronunciations` is laid over the shared `pronunciations` for this engine only.
 - Measured on a GTX 1660 Ti (6 GB, fp32): about 3 to 4 times faster than real time, about 3.5 GB of GPU memory with three voices.

@@ -239,13 +239,14 @@ chatterbox:
   timeout: 300                 # seconds to wait for one piece
   pronunciations:              # laid over the shared pronunciations, Chatterbox only
     Aeshadun: Eye-shah-doon
+  kokoro_clips: "{voice}.wav"  # default clip for entries with only a kokoro_voice
 ```
 
 Per cast member: `chatterbox_voice` is the file name of a reference clip in the worker's voices folder (5 to 15 seconds of clean speech). See [engines.md](engines.md).
 
 ### `engine` on a cast member
 
-`engine: kokoro | elevenlabs | chatterbox` pins that entry to one engine in `--engine hybrid`. Without it, hybrid picks the best voice the entry has (ElevenLabs, then Chatterbox, then Kokoro) and keeps narration on Kokoro.
+`engine: kokoro | elevenlabs | chatterbox` pins that entry to one engine in `--engine hybrid`; `engine: kokoro` also keeps an entry on Kokoro in `--engine chatterbox`. Without it, hybrid picks the best voice the entry has (ElevenLabs, then Chatterbox, then Kokoro) and keeps narration on Kokoro.
 
 ### `output.level_dbfs`
 

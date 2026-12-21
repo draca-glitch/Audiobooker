@@ -239,6 +239,9 @@ def _plan_segment(seg: dict[str, Any], cfg: CastConfig, engine: str,
     """
     if engine == "hybrid":
         active = _hybrid_engine(seg, cfg)
+    elif engine == "chatterbox" and getattr(cfg.entry_for(seg), "engine", None) == "kokoro":
+        # A cast entry may stay on Kokoro in a Chatterbox render.
+        active = "kokoro"
     else:
         active = engine
 
@@ -256,6 +259,9 @@ def _plan_segment(seg: dict[str, Any], cfg: CastConfig, engine: str,
             # key: a new clip under an old file name must render again.
             plan["voice_sha"] = chatterbox.voice_sha(plan["voice"])
             plan["model"] = chatterbox.model_version()
+            speed = cfg.resolve_speed(seg)
+            if abs(speed - 1.0) > 1e-6 and chatterbox.has_speed():
+                plan["speed"] = speed
     elif active == "elevenlabs":
         plan["voice_id"] = cfg.resolve_voice(seg, "elevenlabs")
         base = cfg.resolve_elevenlabs_settings(seg)
@@ -331,7 +337,7 @@ def _render_one(
         assert chatterbox is not None
         # One model on one GPU: calls go to the worker one at a time.
         with kokoro_lock:
-            samples, sr = chatterbox.synth(tts_text, plan["voice"])
+            samples, sr = chatterbox.synth(tts_text, plan["voice"], plan.get("speed", 1.0))
     else:
         assert el_engine is not None
         samples, sr = el_engine.synth(tts_text, plan["voice_id"], plan["settings"])
@@ -429,11 +435,12 @@ def render_segments(
                 f"--engine {engine} (segment: {_seg.get('character') or _seg['type']})"
             )
     if any(
-        plan["engine"] == "chatterbox" and abs(cfg.resolve_speed(seg) - 1.0) > 1e-6
+        plan["engine"] == "chatterbox" and "speed" not in plan
+        and abs(cfg.resolve_speed(seg) - 1.0) > 1e-6
         for _, seg, plan, *_ in to_render
     ):
-        print("  NOTE: Chatterbox has no speed control, the cast file's `speed` is "
-              "ignored on its segments", file=sys.stderr)
+        print("  NOTE: the worker's Chatterbox build has no speed control (upstream), the "
+              "cast file's `speed` is ignored on its segments", file=sys.stderr)
 
     kokoro_lock = threading.Lock()
     stats = {"kokoro_chars": 0, "elevenlabs_chars": 0, "chatterbox_chars": 0}
@@ -445,7 +452,7 @@ def render_segments(
         if plan["engine"] == "kokoro":
             label = f"KO:{plan['voice']} @{plan['speed']}x"
         elif plan["engine"] == "chatterbox":
-            label = f"CB:{plan['voice']}"
+            label = f"CB:{plan['voice']}" + (f" @{plan['speed']}x" if "speed" in plan else "")
         else:
             delivery_label = f" [{plan['delivery']}]" if plan.get("delivery") else ""
             label = (
@@ -534,7 +541,9 @@ def make_engines(cfg: CastConfig, engine: str, threads: int | None = None):
     """Build the TTS engines an engine choice needs: (kokoro, elevenlabs)."""
     kokoro: KokoroEngine | None = None
     el_engine: ElevenLabsEngine | None = None
-    if engine in ("kokoro", "hybrid"):
+    if engine in ("kokoro", "hybrid") or (
+        engine == "chatterbox" and any(m.engine == "kokoro" for m in cfg.cast.values())
+    ):
         kokoro = KokoroEngine(
             cfg.kokoro["model"], cfg.kokoro["voices"],
             cfg.kokoro.get("language", "en-us"),

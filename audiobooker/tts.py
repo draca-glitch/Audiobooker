@@ -168,6 +168,10 @@ class ChatterboxEngine:
             self._info = self._get("/health")
         return self._info
 
+    def has_speed(self) -> bool:
+        """True when the worker's Chatterbox build has a speed control."""
+        return bool(self.info().get("speed"))
+
     def model_version(self) -> str:
         info = self.info()
         return f"{info.get('model', 'chatterbox')}@{info.get('version', 'unknown')}"
@@ -187,17 +191,17 @@ class ChatterboxEngine:
             )
         return entry["sha256"]
 
-    def _synth_piece(self, text: str, voice: str) -> tuple[np.ndarray, int]:
+    def _synth_piece(self, text: str, voice: str, speed: float = 1.0) -> tuple[np.ndarray, int]:
         import soundfile as sf
 
         def _call() -> bytes:
             resp = httpx.post(
                 f"{self.url}/synth",
-                json={"text": text, "voice": voice, "seed": self.seed},
+                json={"text": text, "voice": voice, "seed": self.seed, "speed": speed},
                 headers=self._headers,
                 timeout=httpx.Timeout(connect=15.0, read=self.timeout, write=15.0, pool=15.0),
             )
-            if resp.status_code == 400:
+            if resp.status_code in (400, 422):
                 try:
                     detail = resp.json().get("error", resp.text)
                 except ValueError:
@@ -210,7 +214,7 @@ class ChatterboxEngine:
         samples, sr = sf.read(io.BytesIO(data), dtype="float32")
         if samples.ndim > 1:
             samples = samples.mean(axis=1)
-        if len(text) >= _SHORT_TEXT and len(samples) / sr < len(text) * _MIN_SECONDS_PER_CHAR:
+        if len(text) >= _SHORT_TEXT and len(samples) / sr < len(text) * _MIN_SECONDS_PER_CHAR / max(speed, 1.0):
             # Text that is not spoken is a hole in the book: fail the segment
             # so the run stops, never write the short audio.
             raise RuntimeError(
@@ -219,14 +223,14 @@ class ChatterboxEngine:
             )
         return samples, int(sr)
 
-    def synth(self, text: str, voice: str) -> tuple[np.ndarray, int]:
+    def synth(self, text: str, voice: str, speed: float = 1.0) -> tuple[np.ndarray, int]:
         pieces = split_for_tts(text, self.max_chars)
         if not pieces:
             raise ValueError("empty text")
         out: list[np.ndarray] = []
         sr = 24000
         for n, piece in enumerate(pieces):
-            samples, sr = self._synth_piece(piece, voice)
+            samples, sr = self._synth_piece(piece, voice, speed)
             if n:
                 out.append(np.zeros(int(sr * self.join_pause), dtype=np.float32))
             out.append(samples)

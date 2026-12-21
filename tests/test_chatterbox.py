@@ -29,15 +29,21 @@ class FakeSynth(worker.Synth):
         super().__init__(voices_dir, device="cpu")
         self.seconds_per_char = seconds_per_char
         self.requests: list[tuple[str, str, int]] = []
+        self.speeds: list[float] = []
+        self.has_speed = False
+        self.cut_off = False
 
     def health(self):
         return {"ok": True, "model": worker.MODEL_NAME, "version": "0.0-test",
-                "device": "cpu", "sample_rate": 24000}
+                "device": "cpu", "sample_rate": 24000, "speed": self.has_speed}
 
-    def synth(self, text: str, voice: str, seed: int):
+    def synth(self, text: str, voice: str, seed: int, speed: float = 1.0):
         clip = worker.resolve_voice(self.voices_dir, voice)
         self.requests.append((text, voice, seed))
-        n = int(24000 * self.seconds_per_char * len(text))
+        self.speeds.append(speed)
+        if self.cut_off:
+            raise worker.CutOff("the audio is cut off")
+        n = int(24000 * self.seconds_per_char * len(text) / speed)
         samples = [1.5 * math.sin(i / 20.0) for i in range(n)]  # peaks above 1.0
         return worker.wav_bytes(worker.limit_peak(samples), 24000), worker.clip_sha256(clip)
 
@@ -432,3 +438,62 @@ def test_worker_wants_a_token_off_loopback(voices_dir, monkeypatch, capsys):
     assert worker.main(["--voices-dir", str(voices_dir), "--host", "0.0.0.0"]) == 1
     assert "token is required" in capsys.readouterr().err
     assert worker.host_name("[::1]:8391") == "::1" and worker.host_name("Localhost:80") == "localhost"
+
+
+# --- Fork features, Kokoro clones, staying on Kokoro --------------------
+
+
+def test_speed_reaches_a_worker_that_has_it(served, cast_cfg, tmp_path):
+    synth, url = served
+    seg = [{"type": "narration", "text": "The road ran on past the mill and over the hill."}]
+    effects = EffectRegistry(cast_cfg.effects)
+
+    # Upstream build: no speed, the plan leaves it out.
+    engine = ChatterboxEngine(url)
+    assert "speed" not in _plan_segment(seg[0], cast_cfg, "chatterbox", engine)
+    render_segments(seg, tmp_path / "a", cast_cfg, "chatterbox", None, None, effects, chatterbox=engine)
+    assert synth.speeds == [1.0]
+
+    # Fork build: the narrator's 0.95 is sent and is part of the cache key.
+    synth.has_speed = True
+    engine = ChatterboxEngine(url)
+    assert _plan_segment(seg[0], cast_cfg, "chatterbox", engine)["speed"] == 0.95
+    render_segments(seg, tmp_path / "a", cast_cfg, "chatterbox", None, None, effects, chatterbox=engine)
+    assert synth.speeds == [1.0, 0.95]
+
+
+def test_cut_off_reported_by_the_worker_fails_the_segment(served):
+    synth, url = served
+    synth.cut_off = True
+    with pytest.raises(RuntimeError, match="cut off"):
+        ChatterboxEngine(url).synth("Hello there.", "alice.wav")
+    assert len(synth.requests) == 1  # no retry: the same seed gives the same result
+
+
+def test_kokoro_voices_get_clone_clips_by_default(tmp_path):
+    p = tmp_path / "c.yaml"
+    p.write_text("""
+chatterbox:
+  kokoro_clips: "{voice}.wav"
+cast:
+  narrator:
+    kokoro_voice: am_michael
+    chatterbox_voice: michael_ref.wav
+  John:
+    kokoro_voice: am_fenrir
+  Mera:
+    kokoro_voice: af_bella
+    chatterbox_voice: mera_british.flac
+  _hud:
+    kokoro_voice: af_nova
+    engine: kokoro
+""")
+    cfg = load_cast(p)
+    assert cfg.cast["narrator"].chatterbox_voice == "michael_ref.wav"
+    assert cfg.cast["John"].chatterbox_voice == "am_fenrir.wav"
+    assert cfg.cast["Mera"].chatterbox_voice == "mera_british.flac"
+    # An entry pinned to Kokoro stays there in a Chatterbox render.
+    plan = lambda seg: _plan_segment(seg, cfg, "chatterbox")
+    assert plan({"type": "hud", "text": "Level up."}) == {
+        "engine": "kokoro", "voice": "af_nova", "speed": 1.0, "effect": cfg.resolve_effect_name({"type": "hud"})}
+    assert plan({"type": "dialogue", "character": "John", "text": "x"})["voice"] == "am_fenrir.wav"
