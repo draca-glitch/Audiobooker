@@ -162,6 +162,28 @@ def test_class_marked_breaks_note_marks_and_entities(tmp_path):
         read_epub(bad)
 
 
+def test_book_byte_budget_and_repeated_spine_items(tmp_path, monkeypatch):
+    import pytest
+    from audiobooker import epub as E
+    src = make_epub(tmp_path / "b.epub")
+    first = E.ingest(src, tmp_path / "o1")
+    monkeypatch.setattr(E, "_MAX_BOOK_BYTES", 2000)
+    with pytest.raises(E.EpubTooLarge):
+        E.ingest(src, tmp_path / "o2")
+    monkeypatch.undo()
+
+    dup = tmp_path / "dup.epub"
+    with zipfile.ZipFile(src) as zin, zipfile.ZipFile(dup, "w") as zout:
+        for info in zin.infolist():
+            data = zin.read(info.filename)
+            if info.filename.endswith(".opf"):
+                text = data.decode()
+                ref = text[text.index("<itemref"):text.index("/>", text.index("<itemref")) + 2]
+                data = text.replace("</spine>", ref * 50 + "</spine>").encode()
+            zout.writestr(info.filename, data)
+    assert E.ingest(dup, tmp_path / "o3")["chapters"] == first["chapters"]
+
+
 def test_helpers():
     assert strip_running_header(["My Book Chapter Two It began."], ["My Book", "Chapter Two"]) == ["It began."]
     assert strip_running_header(["It began with My Book."], ["My Book"]) == ["It began with My Book."]

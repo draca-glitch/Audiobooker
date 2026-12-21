@@ -108,6 +108,16 @@ _IMAGE_MAGIC = (
 )
 
 
+# For everything read from one book together; a large illustrated EPUB stays
+# far below it.
+_MAX_BOOK_BYTES = 512 * 1024 * 1024
+_MAX_SPINE_ITEMS = 5000
+
+
+class EpubTooLarge(RuntimeError):
+    """The EPUB unpacks to more than any book would. Stops the ingest."""
+
+
 def _read(zf: zipfile.ZipFile, name: str) -> bytes:
     """Read one member of the EPUB, refusing an absurdly large one."""
     info = zf.getinfo(name)
@@ -122,6 +132,10 @@ def _read(zf: zipfile.ZipFile, name: str) -> bytes:
             if not chunk:
                 break
             total += len(chunk)
+            zf.abk_read = getattr(zf, "abk_read", 0) + len(chunk)
+            if zf.abk_read > _MAX_BOOK_BYTES:
+                raise EpubTooLarge(
+                    f"the EPUB unpacks to more than {_MAX_BOOK_BYTES} bytes, stopping")
             if total > _MAX_MEMBER_BYTES:
                 raise ValueError(f"{name} in the EPUB is larger than {_MAX_MEMBER_BYTES} bytes")
             chunks.append(chunk)
@@ -528,8 +542,15 @@ def read_epub(path: str | Path, keep_italics: bool = False) -> tuple[Book, zipfi
         landmarks.setdefault(target, ref.attrib.get("type", ""))
 
     index = 0
+    seen_ids: set[str] = set()
     for itemref in spine.findall("opf:itemref", _NS) if spine is not None else []:
-        entry = manifest.get(itemref.attrib.get("idref", ""))
+        idref = itemref.attrib.get("idref", "")
+        if idref in seen_ids:
+            continue
+        seen_ids.add(idref)
+        if len(seen_ids) > _MAX_SPINE_ITEMS:
+            raise EpubTooLarge(f"the EPUB lists more than {_MAX_SPINE_ITEMS} spine items")
+        entry = manifest.get(idref)
         if not entry or "html" not in entry["type"]:
             continue
         index += 1
