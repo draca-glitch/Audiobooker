@@ -70,6 +70,7 @@ What to know:
 - **Staying on Kokoro.** A cast entry with `engine: kokoro` is rendered by Kokoro in a Chatterbox render too (for example a HUD voice with a robot effect).
 - **Repeatable.** `chatterbox.seed` fixes the sampling. The cache key holds the SHA-256 of the reference clip, the seed and the model version, so a new clip under an old file name renders again.
 - **Pronunciations** written for Kokoro may read differently here. `chatterbox.pronunciations` is laid over the shared `pronunciations` for this engine only.
+- **Reference clips: neutral text.** Words in the clip can leak into short lines: with a clip containing "Fine, I'll take it", the line "Five hundred." came out as that phrase in 6 of 12 takes. Record 10 to 15 seconds of plain narration without short stock phrases.
 - Measured on a GTX 1660 Ti (6 GB, fp32): about 3 to 4 times faster than real time, about 3.5 GB of GPU memory with three voices.
 - Upstream is retired (no longer maintained since August 2026). Pin the package version and keep a copy of the weights.
 - The model marks its output with an inaudible watermark.
