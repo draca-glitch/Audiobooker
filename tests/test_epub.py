@@ -156,7 +156,8 @@ def test_class_marked_breaks_note_marks_and_entities(tmp_path):
     from audiobooker.epub import read_epub
     bad = tmp_path / "bad.epub"
     with zipfile.ZipFile(bad, "w") as zf:
-        zf.writestr("META-INF/container.xml", '<!DOCTYPE c [<!ENTITY a "aaaa">]><container/>')
+        zf.writestr("META-INF/container.xml",
+                    '<!DOCTYPE c [<!ENTITY a "aaaa">]><container/>'.encode("utf-16"))
     with pytest.raises(Exception, match="entity declarations"):
         read_epub(bad)
 

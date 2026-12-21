@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
 from xml.etree import ElementTree as ET
+from xml.parsers import expat
 
 import yaml
 
@@ -95,7 +96,7 @@ _BREAK_CLASS = re.compile(
     r"soft[-_ ]?break|scene[-_ ]?break|section[-_ ]?break|asterism|ornament|\bspacer\b",
     re.IGNORECASE,
 )
-_NOTE_MARK = re.compile(r"\s*\[\d{1,3}\]")
+_NOTE_MARK = re.compile(r" ?\[\d{1,3}\]")
 
 # No single file inside a book comes near this; a larger one is an archive
 # built to exhaust memory.
@@ -109,17 +110,39 @@ _IMAGE_MAGIC = (
 
 def _read(zf: zipfile.ZipFile, name: str) -> bytes:
     """Read one member of the EPUB, refusing an absurdly large one."""
-    if zf.getinfo(name).file_size > _MAX_MEMBER_BYTES:
-        raise ValueError(f"{name} in the EPUB is larger than {_MAX_MEMBER_BYTES} bytes")
-    return zf.read(name)
+    info = zf.getinfo(name)
+    if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+        raise ValueError(f"{name} in the EPUB uses an unsupported compression method")
+    # The size in the archive's directory can be forged, so the bytes that
+    # actually come out are counted.
+    chunks, total = [], 0
+    with zf.open(info) as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _MAX_MEMBER_BYTES:
+                raise ValueError(f"{name} in the EPUB is larger than {_MAX_MEMBER_BYTES} bytes")
+            chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def _xml(zf: zipfile.ZipFile, name: str) -> ET.Element:
     """Parse an XML member. Entity declarations are refused: no EPUB needs
     them in its package files, and they are how XML bombs are built."""
-    data = _read(zf, name)
-    if b"<!ENTITY" in data:
+    def _refuse(*_args):
         raise ET.ParseError(f"{name}: entity declarations are not accepted")
+
+    # A first pass through expat, the engine ElementTree uses too, so the
+    # check sees what the parser sees whatever the encoding of the file.
+    data = _read(zf, name)
+    probe = expat.ParserCreate()
+    probe.EntityDeclHandler = _refuse
+    try:
+        probe.Parse(data, True)
+    except expat.ExpatError as e:
+        raise ET.ParseError(f"{name}: {e}") from e
     return ET.fromstring(data)
 
 
@@ -174,7 +197,7 @@ class _TextExtractor(HTMLParser):
         self._block_is_heading = False
 
     def _flush(self) -> None:
-        text = re.sub(r"\s+", " ", _NOTE_MARK.sub("", "".join(self._buf))).strip()
+        text = _NOTE_MARK.sub("", re.sub(r"\s+", " ", "".join(self._buf))).strip()
         self._buf = []
         heading = self._block_is_heading
         self._block_is_heading = False
