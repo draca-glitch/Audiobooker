@@ -179,7 +179,11 @@ def test_book_byte_budget_and_repeated_spine_items(tmp_path, monkeypatch):
             if info.filename.endswith(".opf"):
                 text = data.decode()
                 ref = text[text.index("<itemref"):text.index("/>", text.index("<itemref")) + 2]
-                data = text.replace("</spine>", ref * 50 + "</spine>").encode()
+                item = text[text.index("<item "):text.index("/>", text.index("<item ")) + 2]
+                alias = item.replace('id="', 'id="again-', 1)
+                data = (text.replace("</manifest>", alias + "</manifest>")
+                        .replace("</spine>", ref * 50 + ref.replace('idref="', 'idref="again-')
+                                 + "</spine>").encode())
             zout.writestr(info.filename, data)
     assert E.ingest(dup, tmp_path / "o3")["chapters"] == first["chapters"]
 

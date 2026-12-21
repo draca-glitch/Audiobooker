@@ -542,19 +542,21 @@ def read_epub(path: str | Path, keep_italics: bool = False) -> tuple[Book, zipfi
         landmarks.setdefault(target, ref.attrib.get("type", ""))
 
     index = 0
-    seen_ids: set[str] = set()
+    seen_hrefs: set[str] = set()
     for itemref in spine.findall("opf:itemref", _NS) if spine is not None else []:
         idref = itemref.attrib.get("idref", "")
-        if idref in seen_ids:
-            continue
-        seen_ids.add(idref)
-        if len(seen_ids) > _MAX_SPINE_ITEMS:
-            raise EpubTooLarge(f"the EPUB lists more than {_MAX_SPINE_ITEMS} spine items")
         entry = manifest.get(idref)
         if not entry or "html" not in entry["type"]:
             continue
+        # By file, since several manifest ids can name the same one. Each file
+        # is then read once, which keeps the text held within the byte budget.
+        if entry["href"] in seen_hrefs:
+            continue
+        seen_hrefs.add(entry["href"])
+        if len(seen_hrefs) > _MAX_SPINE_ITEMS:
+            raise EpubTooLarge(f"the EPUB lists more than {_MAX_SPINE_ITEMS} spine items")
         index += 1
-        item = SpineItem(index=index, href=entry["href"], item_id=itemref.attrib["idref"])
+        item = SpineItem(index=index, href=entry["href"], item_id=idref)
         item.nav_title = titles.get(entry["href"])
         item.landmark = landmarks.get(entry["href"])
         if nav_path and entry["href"] == nav_path:
