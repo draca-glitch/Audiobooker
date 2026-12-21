@@ -50,6 +50,7 @@ from audiobooker.gen import (
     add_output_args,
     apply_output_args,
     encoder_problem,
+    make_chatterbox,
     make_engines,
     make_llm_client,
     parse_with_cast,
@@ -495,10 +496,21 @@ def run(args: argparse.Namespace) -> int:
     audio_dir = workdir / "audio"
     audio_dir.mkdir(exist_ok=True)
     cast_bytes = cast_path.read_bytes()
+    chatterbox = make_chatterbox(cfg, args.engine)
+    # What a chapter's audio depends on besides its segments. For Chatterbox
+    # that includes the reference clips themselves and the model version, so
+    # a new clip under an old file name renders the chapters again.
+    key_parts: list[Any] = [hashlib.md5(cast_bytes).hexdigest(), cfg.output, args.engine]
+    if chatterbox is not None:
+        try:
+            key_parts += [chatterbox.voices(), chatterbox.model_version()]
+        except RuntimeError as e:
+            log(f"ERROR: {e}")
+            return 1
     todo = []
     for n in sorted(parsed):
         out = workdir / chapters[n - 1]["file"]
-        key = _md5(parsed[n], hashlib.md5(cast_bytes).hexdigest(), cfg.output, args.engine)
+        key = _md5(parsed[n], *key_parts)
         marker = out.with_suffix(".json")
         done = False
         if out.is_file() and marker.is_file():
@@ -539,6 +551,7 @@ def run(args: argparse.Namespace) -> int:
                 render_chapter_audio(
                     parsed[n], cfg, args.engine, workdir / "render" / f"{n:03d}", out,
                     kokoro, el_engine, workers=workers, before_segment=before_segment,
+                    chatterbox=chatterbox,
                 )
             except Exception as e:  # noqa: BLE001
                 render_failed[n] = f"{e.__class__.__name__}: {e}"
@@ -559,7 +572,8 @@ def run(args: argparse.Namespace) -> int:
         return 1
 
     # 5. Assemble
-    book.setdefault("narrator", "Audiobooker (Kokoro)" if args.engine == "kokoro" else "Audiobooker")
+    book.setdefault("narrator", {"kokoro": "Audiobooker (Kokoro)",
+                                 "chatterbox": "Audiobooker (Chatterbox)"}.get(args.engine, "Audiobooker"))
     book.setdefault("comment", f"Narrated by audiobooker {__version__} / {args.engine}")
     manifest_path.write_text(yaml.safe_dump(book, sort_keys=False, allow_unicode=True),
                              encoding="utf-8")
@@ -615,7 +629,8 @@ def main(argv: list[str] | None = None):
                          "<workdir>/labels and no model is called")
     ap.add_argument("--reparse", help="Chapter numbers to parse again, comma separated")
     ap.add_argument("--reingest", action="store_true", help="Read the EPUB again")
-    ap.add_argument("--engine", choices=["kokoro", "elevenlabs", "hybrid"], default="kokoro")
+    ap.add_argument("--engine", choices=["kokoro", "elevenlabs", "hybrid", "chatterbox"],
+                    default="kokoro")
     ap.add_argument("--nice", action="store_true",
                     help="Lowest CPU and disk priority, for a machine with other work")
     ap.add_argument("--log", help="Log file (default: <workdir>/run.log)")

@@ -125,3 +125,52 @@ def pick_gap(
         return gaps["narration"]
 
     return gaps["default"]
+
+
+# --- Splitting long text ------------------------------------------------
+
+_SENTENCE_END = re.compile(r"(?<=[.!?])[\"'\u201d\u2019)\]]*\s+")
+_CLAUSE_END = re.compile(r"(?<=[,;:])\s+")
+
+
+def _pack(parts: list[str], limit: int) -> list[str]:
+    """Join neighbouring parts while the result stays within limit."""
+    out: list[str] = []
+    for part in parts:
+        if out and len(out[-1]) + 1 + len(part) <= limit:
+            out[-1] = f"{out[-1]} {part}"
+        else:
+            out.append(part)
+    return out
+
+
+def split_for_tts(text: str, limit: int = 300) -> list[str]:
+    """Split text into pieces of at most `limit` characters.
+
+    Breaks at sentence ends first, inside an over-long sentence at commas,
+    semicolons and colons, and between words only when nothing else fits.
+    An engine with a fixed generation length cuts a longer piece off without
+    saying so, which is why this exists. No character is dropped: joining
+    the pieces with a space gives the text back (whitespace runs aside).
+    """
+    text = " ".join(text.split())
+    if len(text) <= limit:
+        return [text] if text else []
+    pieces: list[str] = []
+    for sentence in _SENTENCE_END.split(text):
+        if len(sentence) <= limit:
+            pieces.append(sentence)
+            continue
+        for clause in _pack(_CLAUSE_END.split(sentence), limit):
+            if len(clause) <= limit:
+                pieces.append(clause)
+                continue
+            words: list[str] = []
+            for word in clause.split(" "):
+                # A single word longer than the limit is cut hard.
+                while len(word) > limit:
+                    words.append(word[:limit])
+                    word = word[limit:]
+                words.append(word)
+            pieces.extend(_pack(words, limit))
+    return _pack([p for p in pieces if p], limit)

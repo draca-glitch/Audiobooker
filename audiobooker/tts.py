@@ -1,13 +1,15 @@
-"""Thin wrappers around Kokoro and ElevenLabs TTS engines."""
+"""Thin wrappers around the Kokoro, ElevenLabs and Chatterbox TTS engines."""
 
 from __future__ import annotations
 
+import io
 from typing import Any
 
 import httpx
 import numpy as np
 
 from audiobooker.retry import with_retry
+from audiobooker.text import split_for_tts
 
 
 # --- Kokoro -------------------------------------------------------------
@@ -116,6 +118,116 @@ class ElevenLabsEngine:
         pcm_bytes = with_retry(_call, what="elevenlabs tts")
         samples = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
         return samples, self.sample_rate
+
+
+# --- Chatterbox ---------------------------------------------------------
+
+# Speech runs at roughly 15 characters a second. Audio shorter than a third
+# of that for its text means the model stopped early.
+_MIN_SECONDS_PER_CHAR = 1.0 / 45.0
+_SHORT_TEXT = 40  # below this the ratio says nothing
+
+
+class ChatterboxEngine:
+    """Client of the Chatterbox worker (audiobooker/chatterbox_worker.py).
+
+    The model runs in its own environment, usually on another machine's GPU,
+    and this class only speaks HTTP to it. A voice is the file name of a
+    reference clip in the worker's voices folder.
+    """
+
+    def __init__(self, url: str, seed: int = 42, max_chars: int = 300,
+                 join_pause: float = 0.2, timeout: float = 300.0):
+        self.url = url.rstrip("/")
+        self.seed = int(seed)
+        self.max_chars = int(max_chars)
+        self.join_pause = float(join_pause)
+        self.timeout = float(timeout)
+        self._info: dict[str, Any] | None = None
+        self._voices: dict[str, dict[str, str]] | None = None
+
+    def _get(self, path: str) -> dict[str, Any]:
+        def _call() -> dict[str, Any]:
+            resp = httpx.get(f"{self.url}{path}", timeout=self.timeout)
+            resp.raise_for_status()
+            return resp.json()
+
+        try:
+            return with_retry(_call, what=f"chatterbox {path}")
+        except (httpx.HTTPError, ValueError) as e:
+            raise RuntimeError(
+                f"Chatterbox worker at {self.url} did not answer {path} "
+                f"({e.__class__.__name__}: {e}). Start chatterbox_worker.py, or set "
+                f"chatterbox.url in the cast file."
+            ) from e
+
+    def info(self) -> dict[str, Any]:
+        if self._info is None:
+            self._info = self._get("/health")
+        return self._info
+
+    def model_version(self) -> str:
+        info = self.info()
+        return f"{info.get('model', 'chatterbox')}@{info.get('version', 'unknown')}"
+
+    def voices(self) -> dict[str, dict[str, str]]:
+        if self._voices is None:
+            self._voices = self._get("/voices").get("voices") or {}
+        return self._voices
+
+    def voice_sha(self, voice: str) -> str:
+        """SHA-256 of a voice's reference clip, as the worker has it."""
+        entry = self.voices().get(voice)
+        if not entry:
+            raise RuntimeError(
+                f"Chatterbox worker at {self.url} has no reference clip {voice!r}; "
+                f"it has: {', '.join(sorted(self.voices())) or 'none'}"
+            )
+        return entry["sha256"]
+
+    def _synth_piece(self, text: str, voice: str) -> tuple[np.ndarray, int]:
+        import soundfile as sf
+
+        def _call() -> bytes:
+            resp = httpx.post(
+                f"{self.url}/synth",
+                json={"text": text, "voice": voice, "seed": self.seed},
+                timeout=httpx.Timeout(connect=15.0, read=self.timeout, write=15.0, pool=15.0),
+            )
+            if resp.status_code == 400:
+                try:
+                    detail = resp.json().get("error", resp.text)
+                except ValueError:
+                    detail = resp.text
+                raise RuntimeError(f"Chatterbox worker refused the request: {detail}")
+            resp.raise_for_status()
+            return resp.content
+
+        data = with_retry(_call, what="chatterbox tts")
+        samples, sr = sf.read(io.BytesIO(data), dtype="float32")
+        if samples.ndim > 1:
+            samples = samples.mean(axis=1)
+        if len(text) >= _SHORT_TEXT and len(samples) / sr < len(text) * _MIN_SECONDS_PER_CHAR:
+            # Text that is not spoken is a hole in the book: fail the segment
+            # so the run stops, never write the short audio.
+            raise RuntimeError(
+                f"Chatterbox returned {len(samples) / sr:.1f}s of audio for "
+                f"{len(text)} characters, the output was cut off"
+            )
+        return samples, int(sr)
+
+    def synth(self, text: str, voice: str) -> tuple[np.ndarray, int]:
+        pieces = split_for_tts(text, self.max_chars)
+        if not pieces:
+            raise ValueError("empty text")
+        out: list[np.ndarray] = []
+        sr = 24000
+        for n, piece in enumerate(pieces):
+            samples, sr = self._synth_piece(piece, voice)
+            if n:
+                out.append(np.zeros(int(sr * self.join_pause), dtype=np.float32))
+            out.append(samples)
+        return np.concatenate(out), sr
 
 
 # --- Delivery → settings adjuster ---------------------------------------

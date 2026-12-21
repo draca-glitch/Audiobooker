@@ -225,3 +225,29 @@ pronunciations_file: lexicon.yaml   # relative to the cast file
 ```
 
 A YAML mapping (or a file with a `pronunciations:` mapping) shared by several cast files or books. Entries in the cast file's own `pronunciations` win on a clash.
+
+## Added in 0.6.0
+
+### `chatterbox` and `chatterbox_voice`
+
+```yaml
+chatterbox:
+  url: http://127.0.0.1:8391   # the worker; AUDIOBOOKER_CHATTERBOX_URL fills it in when left out
+  seed: 42                     # same seed, text and clip give the same audio
+  max_chars: 300               # longer segments are split at sentence ends
+  join_pause: 0.2              # seconds of silence between the pieces
+  timeout: 300                 # seconds to wait for one piece
+  pronunciations:              # laid over the shared pronunciations, Chatterbox only
+    Aeshadun: Eye-shah-doon
+```
+
+Per cast member: `chatterbox_voice` is the file name of a reference clip in the worker's voices folder (5 to 15 seconds of clean speech). See [engines.md](engines.md).
+
+### `engine` on a cast member
+
+`engine: kokoro | elevenlabs | chatterbox` pins that entry to one engine in `--engine hybrid`. Without it, hybrid picks the best voice the entry has (ElevenLabs, then Chatterbox, then Kokoro) and keeps narration on Kokoro.
+
+### `output.level_dbfs`
+
+Scales every segment so its spoken parts sit at this level (RMS in dBFS, for example `-23`), with a 0.95 peak ceiling. Use it when a book mixes engines. Left out, levels are untouched.
+

@@ -38,6 +38,59 @@ In other words, **hybrid is roughly 3 to 6 times cheaper than pure ElevenLabs**,
 
 Concrete example with the bundled park bench chapter (~320 words, mostly dialogue): hybrid mode sends ~180 characters to ElevenLabs, well under one cent.
 
+## `--engine chatterbox` (local GPU, cloned voices)
+
+Chatterbox Turbo (Resemble AI, MIT) clones a voice from a reference clip of 5 to 15 seconds. It needs a GPU and its own Python environment (it pins torch and numpy), so it runs as a separate worker and audiobooker talks to it over HTTP. Audiobooker itself gains no dependency.
+
+Start the worker with Chatterbox's interpreter, on the machine with the GPU:
+
+```bash
+/path/to/chatterbox/venv/bin/python chatterbox_worker.py --voices-dir voices/
+```
+
+`chatterbox_worker.py` is one self-contained file in the `audiobooker` package folder; copy it to the GPU machine. It listens on `127.0.0.1:8391` and has no authentication. From another machine, reach it through an SSH tunnel (`ssh -L 8391:127.0.0.1:8391 gpu-host`) and leave `chatterbox.url` at its default, or set `AUDIOBOOKER_CHATTERBOX_URL`.
+
+A voice is the file name of a clip in the worker's voices folder:
+
+```yaml
+cast:
+  narrator:
+    chatterbox_voice: narrator.wav
+  Mera:
+    chatterbox_voice: mera.wav
+```
+
+A character without `chatterbox_voice` falls back by gender, then to the narrator, like the other engines.
+
+What to know:
+
+- **No speed control.** The cast file's `speed` is ignored on Chatterbox segments, with a note.
+- **Long segments are split** at sentence ends (`chatterbox.max_chars`, 300) and joined with a short pause. The model stops after a fixed generation length and would otherwise cut a long segment off silently. Audio that is far too short for its text fails the segment, it is never written.
+- **Repeatable.** `chatterbox.seed` fixes the sampling. The cache key holds the SHA-256 of the reference clip, the seed and the model version, so a new clip under an old file name renders again.
+- **Pronunciations** written for Kokoro may read differently here. `chatterbox.pronunciations` is laid over the shared `pronunciations` for this engine only.
+- Measured on a GTX 1660 Ti (6 GB, fp32): about 3 to 4 times faster than real time, about 3.5 GB of GPU memory with three voices.
+- Upstream is retired (no longer maintained since August 2026). Pin the package version and keep a copy of the weights.
+- The model marks its output with an inaudible watermark.
+
+### Chatterbox in `--engine hybrid`
+
+Hybrid sends each character to the best engine it has a voice for: `elevenlabs_voice`, then `chatterbox_voice`, then `kokoro_voice`. Narration, HUD and Entity lines stay on Kokoro. A cast entry can override that with `engine`:
+
+```yaml
+output:
+  level_dbfs: -23          # engines differ in level; this evens out every segment
+cast:
+  narrator:
+    kokoro_voice: am_michael
+    chatterbox_voice: michael.wav
+    engine: chatterbox     # move the narrator too; leave out to keep Kokoro
+  Mera:
+    kokoro_voice: af_bella
+    chatterbox_voice: mera.wav
+```
+
+ElevenLabs and its API key are only needed when a cast entry has an `elevenlabs_voice`.
+
 ## Caching
 
 audiobooker caches aggressively, keyed on the MD5 of the chapter text:

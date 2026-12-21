@@ -57,6 +57,10 @@ DEFAULT_PARSER = {
 }
 
 DEFAULT_OUTPUT = {
+    # Level every segment to this speech loudness (RMS of the voiced parts,
+    # in dBFS, for example -23) with a 0.95 peak ceiling. Engines differ in
+    # level, so set it when a book mixes them. None leaves levels alone.
+    "level_dbfs": None,
     "ffmpeg": "ffmpeg",
     "ffprobe": "ffprobe",
     "codec": "aac",       # aac (ffmpeg's own encoder) | libfdk_aac
@@ -80,9 +84,34 @@ DEFAULT_ELEVENLABS = {
     "output_format": "pcm_24000",
 }
 
+DEFAULT_CHATTERBOX = {
+    # Where the Chatterbox worker listens (audiobooker/chatterbox_worker.py,
+    # started in Chatterbox's own environment on the machine with the GPU).
+    "url": "http://127.0.0.1:8391",
+    # Sampling seed: the same seed, text and clip give the same audio again.
+    "seed": 42,
+    # Longer segments are split at sentence ends: the model stops after a
+    # fixed generation length and would cut a long segment off silently.
+    "max_chars": 300,
+    # Silence between the pieces of a split segment, in seconds.
+    "join_pause": 0.2,
+    # Seconds to wait for one piece. A cold worker loads the model first.
+    "timeout": 300,
+    # Respellings for this engine, laid over the shared `pronunciations`.
+    "pronunciations": {},
+}
+
 DEFAULT_FEATURES = {
     "hud_brackets": False,
     "entity_italics": False,
+}
+
+
+# The cast entry field that holds a character's voice, per engine.
+VOICE_ATTR = {
+    "kokoro": "kokoro_voice",
+    "elevenlabs": "elevenlabs_voice",
+    "chatterbox": "chatterbox_voice",
 }
 
 
@@ -97,6 +126,8 @@ class CharacterVoice:
     kokoro_voice: str | None = None
     elevenlabs_voice: str | None = None
     elevenlabs_settings: dict[str, float] | None = None
+    chatterbox_voice: str | None = None  # reference clip in the worker's voices folder
+    engine: str | None = None  # hybrid mode: render this entry on that engine
     speed: float = 1.0
     effect: str | None = None  # name from `effects` table
     gender: str | None = None  # for fallback resolution
@@ -115,6 +146,7 @@ class CastConfig:
     llm: dict[str, Any] = field(default_factory=lambda: dict(DEFAULT_LLM))
     kokoro: dict[str, Any] = field(default_factory=lambda: dict(DEFAULT_KOKORO))
     elevenlabs: dict[str, Any] = field(default_factory=lambda: dict(DEFAULT_ELEVENLABS))
+    chatterbox: dict[str, Any] = field(default_factory=lambda: dict(DEFAULT_CHATTERBOX))
     features: dict[str, bool] = field(default_factory=lambda: dict(DEFAULT_FEATURES))
     parser: dict[str, Any] = field(default_factory=lambda: dict(DEFAULT_PARSER))
     output: dict[str, Any] = field(default_factory=lambda: dict(DEFAULT_OUTPUT))
@@ -150,9 +182,11 @@ class CastConfig:
     def resolve_voice(self, segment: dict[str, Any], engine: str) -> str:
         """Look up the voice ID/name for a segment under the given engine.
 
-        engine: "kokoro" or "elevenlabs"
+        engine: "kokoro", "elevenlabs" or "chatterbox"
         """
-        attr = "kokoro_voice" if engine == "kokoro" else "elevenlabs_voice"
+        if engine not in VOICE_ATTR:
+            raise ValueError(f"unknown engine {engine!r}")
+        attr = VOICE_ATTR[engine]
 
         # HUD segments use the special _hud entry
         if segment.get("type") == "hud":
@@ -193,6 +227,24 @@ class CastConfig:
                 f"No {engine} voice resolvable for segment {segment!r}"
             )
         return v
+
+    def entry_for(self, segment: dict[str, Any]) -> CharacterVoice | None:
+        """The cast entry a segment's voice comes from, before any fallback
+        to the narrator: _hud, narrator, the character, or the gender fallback."""
+        if segment.get("type") == "hud":
+            return self.cast.get("_hud") or self.cast.get("narrator")
+        if segment.get("type") == "narration":
+            return self.cast.get("narrator")
+        name = self.canonical(segment.get("character", ""))
+        if name and name in self.cast:
+            return self.cast[name]
+        gender = segment.get("gender", "female")
+        return self.cast.get(f"_{gender}_fallback") or self.cast.get(f"_{gender}")
+
+    def uses_engine(self, engine: str) -> bool:
+        """True when a cast entry names this engine or carries a voice for it."""
+        attr = VOICE_ATTR[engine]
+        return any(m.engine == engine or getattr(m, attr) for m in self.cast.values())
 
     def resolve_speed(self, segment: dict[str, Any]) -> float:
         if segment.get("type") == "hud":
@@ -300,6 +352,13 @@ def load_cast(path: str | Path) -> CastConfig:
         kokoro_env["voices"] = os.environ["AUDIOBOOKER_KOKORO_VOICES"]
     cfg.kokoro = _merge(_merge(DEFAULT_KOKORO, kokoro_env), data.get("kokoro"))
     cfg.elevenlabs = _merge(DEFAULT_ELEVENLABS, data.get("elevenlabs"))
+    # Like Kokoro's paths: the worker address differs per machine, so the
+    # environment fills in what the cast file leaves out.
+    chatterbox_env = {}
+    if os.environ.get("AUDIOBOOKER_CHATTERBOX_URL"):
+        chatterbox_env["url"] = os.environ["AUDIOBOOKER_CHATTERBOX_URL"]
+    cfg.chatterbox = _merge(_merge(DEFAULT_CHATTERBOX, chatterbox_env), data.get("chatterbox"))
+    cfg.chatterbox["pronunciations"] = dict(cfg.chatterbox.get("pronunciations") or {})
     cfg.features = _merge(DEFAULT_FEATURES, data.get("features"))
     cfg.gaps = _merge(DEFAULT_GAPS, data.get("gaps"))
     # A lexicon file shared by every book of a series, merged under the
@@ -333,6 +392,8 @@ def load_cast(path: str | Path) -> CastConfig:
             kokoro_voice=voice_data.get("kokoro_voice"),
             elevenlabs_voice=voice_data.get("elevenlabs_voice"),
             elevenlabs_settings=voice_data.get("elevenlabs_settings"),
+            chatterbox_voice=voice_data.get("chatterbox_voice"),
+            engine=voice_data.get("engine"),
             speed=float(voice_data.get("speed", 1.0)),
             effect=voice_data.get("effect"),
             gender=voice_data.get("gender"),
@@ -342,5 +403,11 @@ def load_cast(path: str | Path) -> CastConfig:
 
     if "narrator" not in cfg.cast:
         raise ValueError(f"{p}: cast.yaml must define a 'narrator' entry")
+    for name, member in cfg.cast.items():
+        if member.engine is not None and member.engine not in VOICE_ATTR:
+            raise ValueError(
+                f"{p}: cast.{name}.engine must be one of {', '.join(VOICE_ATTR)}, "
+                f"got {member.engine!r}"
+            )
 
     return cfg

@@ -117,3 +117,30 @@ def resample(samples: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
     if tail.size:
         out = np.concatenate([out, tail], axis=1)
     return out.flatten()
+
+
+def level_speech(samples: np.ndarray, target_dbfs: float, sr: int,
+                 peak: float = 0.95) -> np.ndarray:
+    """Scale a segment so its voiced parts sit at target_dbfs (RMS).
+
+    Frames of 50 ms quieter than 30 dB under the loudest one count as pauses
+    and are left out of the measurement, so a line with long pauses is not
+    turned up. The gain is capped so the peak stays at or under `peak`.
+    Silence is returned unchanged.
+    """
+    samples = np.asarray(samples, dtype=np.float32)
+    frame = max(1, int(sr * 0.05))
+    n = len(samples) // frame
+    if n == 0:
+        return samples
+    power = (samples[: n * frame].reshape(n, frame).astype(np.float64) ** 2).mean(axis=1)
+    loudest = power.max()
+    if loudest <= 1e-12:
+        return samples
+    voiced = power[power >= loudest * 1e-3]
+    gain = 10 ** (float(target_dbfs) / 20.0) / float(np.sqrt(voiced.mean()))
+    top = float(np.abs(samples).max())
+    if top * gain > peak:
+        gain = peak / top
+    return (samples * gain).astype(np.float32)
+

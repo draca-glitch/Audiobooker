@@ -3,7 +3,7 @@
 Pipeline:
   1. Read chapter text
   2. Parse into segments via LLM (using cast.yaml features)
-  3. Render each segment via Kokoro / ElevenLabs / hybrid, with effects
+  3. Render each segment via Kokoro / ElevenLabs / Chatterbox / hybrid, with effects
   4. Concatenate WAVs via ffmpeg
   5. Re-encode to AAC M4B (default) or keep WAV
 """
@@ -28,10 +28,11 @@ import soundfile as sf
 from audiobooker import __version__
 from audiobooker.api import LLMClient
 from audiobooker.config import CastConfig, load_cast
-from audiobooker.effects import EffectRegistry, resample
+from audiobooker.effects import EffectRegistry, level_speech, resample
 from audiobooker.parser import parse_chapter
 from audiobooker.text import fix_pronunciation, pick_gap
 from audiobooker.tts import (
+    ChatterboxEngine,
     ElevenLabsEngine,
     KokoroEngine,
     adjust_settings_for_delivery,
@@ -206,19 +207,38 @@ def reencode_to_aac(
 # --- Unified per-segment renderer ---------------------------------------
 
 
-def _plan_segment(seg: dict[str, Any], cfg: CastConfig, engine: str) -> dict[str, Any]:
+def _hybrid_engine(seg: dict[str, Any], cfg: CastConfig) -> str:
+    """Which engine renders a segment in hybrid mode.
+
+    A cast entry's `engine` decides when it is set. Otherwise narration, HUD
+    and Entity lines stay on Kokoro, and a character goes to the best engine
+    it has a voice for: ElevenLabs, then Chatterbox, then Kokoro. So only the
+    characters given a paid or a cloned voice leave Kokoro.
+    """
+    entry = cfg.entry_for(seg)
+    if entry is not None and entry.engine:
+        return entry.engine
+    if is_kokoro_segment(seg):
+        return "kokoro"
+    if entry is not None:
+        if entry.elevenlabs_voice:
+            return "elevenlabs"
+        if entry.chatterbox_voice:
+            return "chatterbox"
+        if entry.kokoro_voice:
+            return "kokoro"
+    return "elevenlabs"
+
+
+def _plan_segment(seg: dict[str, Any], cfg: CastConfig, engine: str,
+                  chatterbox: ChatterboxEngine | None = None) -> dict[str, Any]:
     """Decide how one segment should be rendered.
 
     Returns a dict capturing engine + all its inputs so it can be hashed
     into a stable cache key and handed to a worker thread.
     """
     if engine == "hybrid":
-        active = "kokoro" if is_kokoro_segment(seg) else "elevenlabs"
-        # A cast member with a Kokoro voice and no ElevenLabs voice stays on
-        # Kokoro, so only the characters given an ElevenLabs voice cost credits.
-        member = cfg.cast.get(cfg.canonical(seg.get("character") or ""))
-        if active == "elevenlabs" and member and member.kokoro_voice and not member.elevenlabs_voice:
-            active = "kokoro"
+        active = _hybrid_engine(seg, cfg)
     else:
         active = engine
 
@@ -226,13 +246,27 @@ def _plan_segment(seg: dict[str, Any], cfg: CastConfig, engine: str) -> dict[str
     if active == "kokoro":
         plan["voice"] = cfg.resolve_voice(seg, "kokoro")
         plan["speed"] = cfg.resolve_speed(seg)
-    else:
+    elif active == "chatterbox":
+        plan["voice"] = cfg.resolve_voice(seg, "chatterbox")
+        plan["seed"] = int(cfg.chatterbox["seed"])
+        plan["max_chars"] = int(cfg.chatterbox["max_chars"])
+        plan["pron"] = cfg.chatterbox["pronunciations"]
+        if chatterbox is not None:
+            # The clip's hash and the model version are part of the cache
+            # key: a new clip under an old file name must render again.
+            plan["voice_sha"] = chatterbox.voice_sha(plan["voice"])
+            plan["model"] = chatterbox.model_version()
+    elif active == "elevenlabs":
         plan["voice_id"] = cfg.resolve_voice(seg, "elevenlabs")
         base = cfg.resolve_elevenlabs_settings(seg)
         delivery = seg.get("delivery", "")
         plan["settings"] = adjust_settings_for_delivery(base, delivery)
         plan["delivery"] = delivery
+    else:
+        raise ValueError(f"unknown engine {active!r}")
     plan["effect"] = cfg.resolve_effect_name(seg)
+    if cfg.output.get("level_dbfs") is not None:
+        plan["level_dbfs"] = float(cfg.output["level_dbfs"])
     return plan
 
 
@@ -271,6 +305,7 @@ def _render_one(
     effects: EffectRegistry,
     kokoro_lock: threading.Lock,
     target_sr: int,
+    chatterbox: ChatterboxEngine | None = None,
 ) -> tuple[np.ndarray, int]:
     """Synthesize one segment and return (samples, target_sr).
 
@@ -280,7 +315,10 @@ def _render_one(
     this, ffmpeg's concat demuxer silently reinterprets the second input
     at the first input's rate, pitch-shifting the later engine's output.
     """
-    tts_text = fix_pronunciation(text, cfg.pronunciations)
+    pronunciations = cfg.pronunciations
+    if plan["engine"] == "chatterbox" and plan.get("pron"):
+        pronunciations = {**cfg.pronunciations, **plan["pron"]}
+    tts_text = fix_pronunciation(text, pronunciations)
     if plan["engine"] == "kokoro":
         assert kokoro is not None
         # ONNX Runtime sessions are not guaranteed re-entrant across Python
@@ -289,10 +327,17 @@ def _render_one(
             samples, sr = kokoro.synth(
                 tts_text, voice=plan["voice"], speed=plan["speed"]
             )
+    elif plan["engine"] == "chatterbox":
+        assert chatterbox is not None
+        # One model on one GPU: calls go to the worker one at a time.
+        with kokoro_lock:
+            samples, sr = chatterbox.synth(tts_text, plan["voice"])
     else:
         assert el_engine is not None
         samples, sr = el_engine.synth(tts_text, plan["voice_id"], plan["settings"])
     samples = effects.apply(plan["effect"], samples, sr)
+    if plan.get("level_dbfs") is not None:
+        samples = level_speech(samples, plan["level_dbfs"], sr)
     samples = resample(samples, sr, target_sr)
     return samples, target_sr
 
@@ -309,6 +354,7 @@ def render_segments(
     force: bool = False,
     workers: int = 1,
     before_segment: Any = None,
+    chatterbox: ChatterboxEngine | None = None,
 ) -> list[str]:
     """Render all segments to seg_dir/NNNN.wav, return their paths in order.
 
@@ -338,7 +384,7 @@ def render_segments(
         if not text.strip():
             skipped_empty += 1
             continue
-        plan = _plan_segment(seg, cfg, engine)
+        plan = _plan_segment(seg, cfg, engine, chatterbox)
 
         prev_seg = segments[i - 1] if i > 0 else None
         next_seg = segments[i + 1] if i < n - 1 else None
@@ -375,8 +421,22 @@ def render_segments(
     if skipped_empty:
         print(f"  Skipped: {skipped_empty} empty segments")
 
+    for _, _seg, _plan, *_ in to_render:
+        missing = {"kokoro": kokoro, "elevenlabs": el_engine, "chatterbox": chatterbox}
+        if missing[_plan["engine"]] is None:
+            raise RuntimeError(
+                f"a segment needs the {_plan['engine']} engine, which is not set up for "
+                f"--engine {engine} (segment: {_seg.get('character') or _seg['type']})"
+            )
+    if any(
+        plan["engine"] == "chatterbox" and abs(cfg.resolve_speed(seg) - 1.0) > 1e-6
+        for _, seg, plan, *_ in to_render
+    ):
+        print("  NOTE: Chatterbox has no speed control, the cast file's `speed` is "
+              "ignored on its segments", file=sys.stderr)
+
     kokoro_lock = threading.Lock()
-    stats = {"kokoro_chars": 0, "elevenlabs_chars": 0}
+    stats = {"kokoro_chars": 0, "elevenlabs_chars": 0, "chatterbox_chars": 0}
     stats_lock = threading.Lock()
 
     def _task(i: int, seg: dict[str, Any], plan: dict[str, Any], key: str,
@@ -384,6 +444,8 @@ def render_segments(
         char = f" - {seg.get('character')}" if seg.get("character") else ""
         if plan["engine"] == "kokoro":
             label = f"KO:{plan['voice']} @{plan['speed']}x"
+        elif plan["engine"] == "chatterbox":
+            label = f"CB:{plan['voice']}"
         else:
             delivery_label = f" [{plan['delivery']}]" if plan.get("delivery") else ""
             label = (
@@ -397,7 +459,7 @@ def render_segments(
 
         samples, sr = _render_one(
             seg["text"], plan, cfg, kokoro, el_engine, effects,
-            kokoro_lock, target_sr,
+            kokoro_lock, target_sr, chatterbox,
         )
         # All segments now share target_sr (resampled in _render_one). Gap
         # is sized from that same rate, so ffmpeg concat stays consistent.
@@ -456,7 +518,8 @@ def render_segments(
     if engine == "hybrid":
         print(
             f"  Kokoro: {stats['kokoro_chars']} chars | "
-            f"ElevenLabs: {stats['elevenlabs_chars']} chars"
+            f"ElevenLabs: {stats['elevenlabs_chars']} chars | "
+            f"Chatterbox: {stats['chatterbox_chars']} chars"
         )
     elif engine == "elevenlabs":
         print(f"  Total characters sent to ElevenLabs: {stats['elevenlabs_chars']}")
@@ -477,7 +540,8 @@ def make_engines(cfg: CastConfig, engine: str, threads: int | None = None):
             cfg.kokoro.get("language", "en-us"),
             threads=threads or cfg.kokoro.get("threads"),
         )
-    if engine in ("elevenlabs", "hybrid"):
+    # Hybrid only needs ElevenLabs (and its API key) when the cast uses it.
+    if engine == "elevenlabs" or (engine == "hybrid" and cfg.uses_engine("elevenlabs")):
         el_engine = ElevenLabsEngine(
             api_url=cfg.elevenlabs["api_url"],
             model=cfg.elevenlabs["model"],
@@ -485,6 +549,17 @@ def make_engines(cfg: CastConfig, engine: str, threads: int | None = None):
             output_format=cfg.elevenlabs["output_format"],
         )
     return kokoro, el_engine
+
+
+def make_chatterbox(cfg: CastConfig, engine: str) -> ChatterboxEngine | None:
+    """The Chatterbox client, when the engine choice needs one."""
+    if engine != "chatterbox" and not (engine == "hybrid" and cfg.uses_engine("chatterbox")):
+        return None
+    cb = cfg.chatterbox
+    return ChatterboxEngine(
+        cb["url"], seed=int(cb["seed"]), max_chars=int(cb["max_chars"]),
+        join_pause=float(cb["join_pause"]), timeout=float(cb["timeout"]),
+    )
 
 
 def render_chapter_audio(
@@ -500,6 +575,7 @@ def render_chapter_audio(
     force: bool = False,
     workers: int = 1,
     before_segment: Any = None,
+    chatterbox: ChatterboxEngine | None = None,
 ) -> None:
     """Segments to one audio file: render, concatenate, encode.
 
@@ -511,6 +587,7 @@ def render_chapter_audio(
     wav_paths = render_segments(
         segments, seg_dir, cfg, engine, kokoro, el_engine, effects,
         force=force, workers=workers, before_segment=before_segment,
+        chatterbox=chatterbox,
     )
     output_path.parent.mkdir(parents=True, exist_ok=True)
     wav_output = output_path.with_name(output_path.name + ".concat.wav")
@@ -604,10 +681,11 @@ def main():
     )
     parser.add_argument(
         "--engine",
-        choices=["kokoro", "elevenlabs", "hybrid"],
+        choices=["kokoro", "elevenlabs", "hybrid", "chatterbox"],
         default="kokoro",
         help="TTS engine: kokoro (local, free), elevenlabs (cloud, premium), "
-             "hybrid (kokoro for narration/HUD/Entity + elevenlabs for character dialogue)",
+             "hybrid (kokoro for narration/HUD/Entity + elevenlabs for character dialogue), "
+             "chatterbox (local GPU, voices cloned from reference clips, needs the worker)",
     )
     parser.add_argument(
         "--workers",
@@ -633,7 +711,8 @@ def main():
     output_dir = Path(cfg.output_dir).expanduser()
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    suffix = {"kokoro": "", "elevenlabs": "-el", "hybrid": "-hy"}[args.engine]
+    suffix = {"kokoro": "", "elevenlabs": "-el", "hybrid": "-hy",
+              "chatterbox": "-cb"}[args.engine]
     ext = "m4b" if args.format == "aac" else "wav"
     output_path = (
         Path(args.output) if args.output
@@ -694,12 +773,13 @@ def main():
     )
     seg_dir = output_dir / f"{content_hash}{suffix}-segments"
     kokoro, el_engine = make_engines(cfg, args.engine, threads=args.threads)
+    chatterbox = make_chatterbox(cfg, args.engine)
 
     t0 = time.time()
     try:
         render_chapter_audio(
             segments, cfg, args.engine, seg_dir, output_path, kokoro, el_engine,
-            fmt=args.format, force=args.force, workers=workers,
+            fmt=args.format, force=args.force, workers=workers, chatterbox=chatterbox,
         )
     except RuntimeError as e:
         print(f"ERROR: {e}", file=sys.stderr)
