@@ -108,8 +108,10 @@ def test_coverage_check_catches_dropped_content():
 
 def test_parse_chapter_falls_back_to_halves_on_coverage_failure():
     from audiobooker.parser import parse_chapter
+    # The quoted word makes it dialogue-bearing text, which goes to the model
+    # (pure narration is segmented without a call).
     text = ("alpha bravo charlie delta echo " * 40 + "\n\n"
-            + "foxtrot golf hotel india juliet " * 40)
+            + "foxtrot golf hotel india juliet " * 40 + '"kilo"')
     half_a = _seg_json(["alpha bravo charlie delta echo " * 40])
     half_b = _seg_json(["foxtrot golf hotel india juliet " * 40])
     truncated = _seg_json(["alpha bravo charlie delta echo " * 4])  # ~10%

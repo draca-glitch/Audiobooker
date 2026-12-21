@@ -1,6 +1,6 @@
 # CLI reference
 
-> All five commands installed by audiobooker.
+> All eight commands installed by audiobooker. For the EPUB to audiobook run, see [book.md](book.md).
 
 ## `audiobooker`
 
@@ -18,8 +18,16 @@ audiobooker <chapter_file> --cast <cast.yaml> [options]
   --workers N              Parallel render workers. Defaults to 4 when
                            ElevenLabs is in use (HTTP-bound, parallelizes well)
                            and 1 for Kokoro-only.
+  --model ID               LLM model for the parser, overriding the cast file
+  --threads N              Cap on ONNX Runtime threads for Kokoro
+  --aac-profile {lc,he}    AAC profile (he = HE-AAC v1, needs libfdk_aac)
+  --bitrate RATE           AAC bitrate, for example 64k or 80k
+  --channels {1,2}         1 = mono, 2 = stereo (default)
+  --ffmpeg PATH            ffmpeg binary to use
   --version                Print audiobooker version and exit.
 ```
+
+Chapters longer than `parser.chunk_words` (1200) are parsed in parts, with the end of the previous part given to the model as context. Paragraphs without quoted speech are segmented without a model call. A line holding only `***`, `* * *`, `---` or `#` is a scene break and becomes a pause.
 
 `--segments-only` is handy when iterating: parse the chapter once, inspect the segment JSON, fix any miss-attributed dialogue in the cast, then run the full render. The segment JSON is cached so the LLM only gets called once per chapter regardless.
 
@@ -35,7 +43,53 @@ This means you can iterate on one character's voice and only pay for that charac
 
 ### Retries
 
-All HTTP calls (Anthropic / OpenAI-compatible parser, ElevenLabs TTS, ElevenLabs Sound Generation) retry automatically on network errors, read timeouts and 5xx responses with exponential backoff. 4xx responses (bad key, invalid voice, quota exceeded) surface immediately — retrying them is pointless.
+All HTTP calls (Anthropic / OpenAI-compatible parser, ElevenLabs TTS, ElevenLabs Sound Generation) retry automatically on network errors, read timeouts and 5xx responses with exponential backoff. 4xx responses (bad key, invalid voice, quota exceeded) surface immediately; retrying them is pointless. 429 is retried, honoring Retry-After.
+
+## `audiobooker-book`
+
+EPUB to finished M4B in one resumable run. See [book.md](book.md).
+
+```
+audiobooker-book [book.epub] --workdir DIR [options]
+
+  --cast PATH              Cast file (default: <workdir>/cast.yaml, drafted when missing)
+  --update-cast            Add this book's new characters to an existing cast (series)
+  --output PATH            Output M4B (default: <workdir>/<title>.m4b)
+  --chapters SPEC          Only these chapters, for example 1-3 or 1,4-6
+  --stop-after {ingest,cast,parse}
+  --dry-run                Words, parser calls and an LLM cost estimate; nothing is sent
+  --reparse N,N            Parse these chapters again
+  --reingest               Read the EPUB again
+  --nice                   Lowest CPU and disk priority
+  --log PATH               Log file (default: <workdir>/run.log)
+  --narrator-voice VOICE   Narrator voice when a cast is drafted (default am_michael)
+  --main N                 Characters with a voice of their own in a drafted cast (default 12)
+  --parts, --min-words, --skip, --include    passed to the ingest
+  --model, --threads, --aac-profile, --bitrate, --channels, --ffmpeg    as for `audiobooker`
+```
+
+## `audiobooker-epub`
+
+Split an EPUB into chapter text files, `book.yaml` and `ingest-manifest.yaml`.
+
+```
+audiobooker-epub <book.epub> --out DIR
+                 [--parts announce|chapter|drop] [--min-words 20]
+                 [--skip N,N] [--include N,N] [--keep-italics] [--no-spoken-titles]
+```
+
+`--skip` and `--include` take the `index` numbers of `ingest-manifest.yaml`.
+
+## `audiobooker-cast`
+
+Draft a cast file from a book's text, or add a book's new characters to an existing one.
+
+```
+audiobooker-cast <BOOKDIR>... --out cast.yaml [--cast series.yaml]
+                 [--main 12] [--narrator-voice am_michael] [--model ID]
+```
+
+Suggested pronunciations land under `pronunciation_candidates`, which the renderer ignores until you move an entry into `pronunciations`.
 
 ## `audiobooker-assemble`
 
@@ -58,6 +112,8 @@ chapters:
   - title: "Chapter 2"
     file: out/ghi789.m4b
 ```
+
+Optional manifest keys: `series`, `series_index`, `cover` (embedded as the cover image), `narrator`, `comment`. Options: `--ffmpeg PATH`, `--ffprobe PATH`.
 
 The assembler probes each file for duration and generates ffmpeg chapter metadata automatically. Audiobook players (Apple Books, Prologue, Smart Audiobook Player, etc.) can navigate the resulting M4B by chapter.
 

@@ -35,7 +35,7 @@ engine_defaults:
   sample_rate: 24000              # Kokoro is 24kHz native; leave this unless you know why
   llm:
     base_url: https://api.anthropic.com/v1
-    model: claude-opus-4-6
+    model: claude-opus-5-5
     api_key_env: ANTHROPIC_API_KEY    # only the env var NAME, never put a key here
     compat: anthropic                  # "anthropic" or "openai"
     max_tokens: 16384
@@ -166,3 +166,62 @@ gaps:
 ```
 
 Trailing silence (in seconds) inserted after each segment before concatenation. The defaults work for most prose; only override these if your specific narration style needs different pacing.
+
+## Added in 0.4.0
+
+### `aliases` and `notes` on a cast member
+
+```yaml
+cast:
+  Belgarath:
+    kokoro_voice: bm_george
+    aliases: [Mister Wolf, Old Wolf, Wolf]
+    notes: old storyteller, gruff, dry humour
+```
+
+Every name in `aliases` resolves to this entry's voice, and the parser is told to use the entry's name for all of them. Names are matched without regard to case. `notes` (and `lines`, which `audiobooker-cast` writes) are for the reader only.
+
+### `engine_defaults.llm`
+
+```yaml
+engine_defaults:
+  llm:
+    model: claude-opus-5-5
+    fallback_model: claude-sonnet-5-5   # second try for a passage the first model fails on; "" = none
+    effort: low                         # optional, Anthropic output_config.effort
+```
+
+`--model` on the command line and the environment variable `AUDIOBOOKER_LLM_MODEL` override `model`.
+
+### `parser`
+
+```yaml
+parser:
+  chunk_words: 1200        # long chapters are parsed in parts of about this size
+  scene_break_pause: 2.5   # seconds of silence at a scene break
+  title_pause: 1.2         # seconds after a chapter heading that opens the text
+```
+
+### `output`
+
+```yaml
+output:
+  ffmpeg: ffmpeg           # or the path of a build with libfdk_aac
+  ffprobe: ffprobe
+  profile: lc              # lc | he (HE-AAC v1, needs libfdk_aac)
+  bitrate: 64k
+  channels: 2              # 1 = mono
+  sample_rate: 44100       # optional resample at the encode
+```
+
+### `kokoro.threads` and Kokoro's location
+
+`kokoro.threads: 4` caps the ONNX Runtime threads. A cast file shared between machines can leave `model` and `voices` out: `AUDIOBOOKER_KOKORO_MODEL` and `AUDIOBOOKER_KOKORO_VOICES` fill them in. The two files are the `kokoro-v1.0.onnx` and `voices-v1.0.bin` release assets of the kokoro-onnx project.
+
+### `pronunciations_file`
+
+```yaml
+pronunciations_file: lexicon.yaml   # relative to the cast file
+```
+
+A YAML mapping (or a file with a `pronunciations:` mapping) shared by several cast files or books. Entries in the cast file's own `pronunciations` win on a clash.

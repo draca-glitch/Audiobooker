@@ -131,6 +131,15 @@ audiobooker-mix-sfx \
     --config examples/chapter-hud-sfx-config.example.json
 ```
 
+## A whole book from an EPUB
+
+```
+audiobooker-book book.epub --workdir work/mybook --dry-run   # size and LLM cost estimate
+audiobooker-book book.epub --workdir work/mybook             # ingest, cast, parse, render, assemble
+```
+
+Chapters come from the EPUB's spine, a cast is drafted from the text, and the run is resumable per chapter. See [docs/book.md](docs/book.md).
+
 ## Recommended workflow: drive it from an AI assistant
 
 The cleanest way to use audiobooker is **through an AI coding assistant** (Claude Code, Cursor, Aider, Continue, etc.) rather than by hand. The workflow is naturally collaborative and the tooling rewards an agent that can read your prose, edit `cast.yaml`, run renders, and iterate on the result.
@@ -147,11 +156,12 @@ You can absolutely run audiobooker by hand, but the configuration files are exac
 
 ## Documentation
 
+- **[docs/book.md](docs/book.md)**: from an EPUB to a finished audiobook in one resumable run (ingest, cast draft, QA report, series casts)
 - **[docs/cast-yaml.md](docs/cast-yaml.md)**: full `cast.yaml` schema reference (engine_defaults, kokoro, elevenlabs, cast, pronunciations, effects, gaps)
 - **[docs/llm-backends.md](docs/llm-backends.md)**: chapter-parser LLM options (Anthropic, Ollama, serverless gateways)
 - **[docs/engines.md](docs/engines.md)**: TTS engines (kokoro, elevenlabs, hybrid), the cost-per-book table, caching
 - **[docs/sfx.md](docs/sfx.md)**: SFX layering, ambient/oneshot config, where to get SFX files, on-demand generation
-- **[docs/cli.md](docs/cli.md)**: full CLI reference for all five commands
+- **[docs/cli.md](docs/cli.md)**: full CLI reference for all eight commands
 
 ## Supporting audiobooker
 

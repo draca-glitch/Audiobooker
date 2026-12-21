@@ -16,18 +16,37 @@ from audiobooker.retry import with_retry
 class KokoroEngine:
     """Lazy-loaded Kokoro ONNX TTS engine."""
 
-    def __init__(self, model_path: str, voices_path: str, language: str = "en-us"):
+    def __init__(self, model_path: str, voices_path: str, language: str = "en-us",
+                 threads: int | None = None):
         self.model_path = model_path
         self.voices_path = voices_path
         self.language = language
+        self.threads = int(threads) if threads else None
         self._kokoro = None
 
     def _load(self):
         if self._kokoro is None:
             from kokoro_onnx import Kokoro
 
-            self._kokoro = Kokoro(self.model_path, self.voices_path)
+            if self.threads:
+                # A capped session, so a render can share the machine with
+                # other work (a media server, for one).
+                import onnxruntime as rt
+
+                opts = rt.SessionOptions()
+                opts.intra_op_num_threads = self.threads
+                opts.inter_op_num_threads = 1
+                session = rt.InferenceSession(
+                    self.model_path, sess_options=opts,
+                    providers=["CPUExecutionProvider"],
+                )
+                self._kokoro = Kokoro.from_session(session, self.voices_path)
+            else:
+                self._kokoro = Kokoro(self.model_path, self.voices_path)
         return self._kokoro
+
+    def voices(self) -> list[str]:
+        return sorted(self._load().get_voices())
 
     def synth(self, text: str, voice: str, speed: float = 1.0) -> tuple[np.ndarray, int]:
         kokoro = self._load()

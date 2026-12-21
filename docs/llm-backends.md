@@ -8,7 +8,7 @@
 engine_defaults:
   llm:
     base_url: https://api.anthropic.com/v1
-    model: claude-opus-4-6
+    model: claude-opus-5-5
     api_key_env: ANTHROPIC_API_KEY
     compat: anthropic
     max_tokens: 16384
@@ -47,7 +47,7 @@ Anything that speaks the OpenAI `/chat/completions` shape works:
 engine_defaults:
   llm:
     base_url: https://inference.do-ai.run/v1     # or https://openrouter.ai/api/v1, etc.
-    model: anthropic-claude-opus-4.6              # whatever the provider exposes
+    model: anthropic-claude-opus-5.5              # whatever the provider exposes
     api_key_env: DO_GRADIENT_API_KEY              # or OPENROUTER_API_KEY, etc.
     compat: openai
     max_tokens: 16384

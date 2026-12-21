@@ -34,16 +34,43 @@ DEFAULT_GAPS = {
 
 DEFAULT_LLM = {
     "base_url": "https://api.anthropic.com/v1",
-    "model": "claude-opus-4-6",
+    "model": "claude-opus-5-5",
+    # Tried once when the main model declines a passage or returns unusable
+    # output. Empty string disables the second attempt.
+    "fallback_model": "claude-sonnet-5-5",
     "api_key_env": "ANTHROPIC_API_KEY",
     "max_tokens": 16384,
     "compat": "anthropic",  # "anthropic" | "openai"
+    # Optional output_config.effort for Anthropic models (low | medium |
+    # high | xhigh | max). None leaves the model's own default.
+    "effort": None,
+}
+
+DEFAULT_PARSER = {
+    # Long chapters are parsed in chunks of about this many words. A chunk
+    # never ends inside a dialogue exchange when a calmer boundary is near.
+    "chunk_words": 1200,
+    # Pause after a scene break, in seconds.
+    "scene_break_pause": 2.5,
+    # Pause after a chapter heading that opens the text, in seconds.
+    "title_pause": 1.2,
+}
+
+DEFAULT_OUTPUT = {
+    "ffmpeg": "ffmpeg",
+    "ffprobe": "ffprobe",
+    "codec": "aac",       # aac (ffmpeg's own encoder) | libfdk_aac
+    "profile": "lc",      # lc | he (HE-AAC v1, needs libfdk_aac)
+    "bitrate": "64k",
+    "channels": 2,
 }
 
 DEFAULT_KOKORO = {
     "model": "/opt/kokoro/kokoro-v1.0.onnx",
     "voices": "/opt/kokoro/voices-v1.0.bin",
     "language": "en-us",
+    # ONNX Runtime threads for Kokoro. None lets ONNX Runtime take every core.
+    "threads": None,
 }
 
 DEFAULT_ELEVENLABS = {
@@ -73,6 +100,8 @@ class CharacterVoice:
     speed: float = 1.0
     effect: str | None = None  # name from `effects` table
     gender: str | None = None  # for fallback resolution
+    aliases: list[str] = field(default_factory=list)  # other names of the same character
+    notes: str | None = None  # free text for humans, never used for rendering
 
 
 @dataclass
@@ -87,8 +116,34 @@ class CastConfig:
     kokoro: dict[str, Any] = field(default_factory=lambda: dict(DEFAULT_KOKORO))
     elevenlabs: dict[str, Any] = field(default_factory=lambda: dict(DEFAULT_ELEVENLABS))
     features: dict[str, bool] = field(default_factory=lambda: dict(DEFAULT_FEATURES))
+    parser: dict[str, Any] = field(default_factory=lambda: dict(DEFAULT_PARSER))
+    output: dict[str, Any] = field(default_factory=lambda: dict(DEFAULT_OUTPUT))
     output_dir: str = DEFAULT_OUTPUT_DIR
     sample_rate: int = DEFAULT_SAMPLE_RATE
+
+    # ---- Character names -------------------------------------------------
+
+    def character_names(self) -> list[str]:
+        """Cast members that are characters (no narrator, no _special entries)."""
+        return [n for n in self.cast if n != "narrator" and not n.startswith("_")]
+
+    def alias_map(self) -> dict[str, str]:
+        """Lower-cased name or alias -> the cast entry it belongs to."""
+        out: dict[str, str] = {}
+        for name in self.character_names():
+            out[name.lower()] = name
+        for name in self.character_names():
+            for alias in self.cast[name].aliases:
+                out.setdefault(str(alias).lower(), name)
+        return out
+
+    def canonical(self, name: str | None) -> str:
+        """Map a name the parser returned to its cast entry, if there is one."""
+        if not name:
+            return ""
+        if name in self.cast:
+            return name
+        return self.alias_map().get(name.strip().lower(), name)
 
     # ---- Voice resolution ------------------------------------------------
 
@@ -117,7 +172,7 @@ class CastConfig:
             raise ValueError("cast.yaml must define a 'narrator' entry")
 
         # Dialogue: by character name, then by gender fallback
-        name = segment.get("character", "")
+        name = self.canonical(segment.get("character", ""))
         if name and name in self.cast:
             v = getattr(self.cast[name], attr)
             if v:
@@ -146,7 +201,7 @@ class CastConfig:
         if segment.get("type") == "narration":
             char = self.cast.get("narrator")
             return char.speed if char else 1.0
-        name = segment.get("character", "")
+        name = self.canonical(segment.get("character", ""))
         if name in self.cast:
             return self.cast[name].speed
         return 1.0
@@ -157,7 +212,7 @@ class CastConfig:
             return char.effect if char else None
         if segment.get("type") != "dialogue":
             return None
-        name = segment.get("character", "")
+        name = self.canonical(segment.get("character", ""))
         if name in self.cast:
             return self.cast[name].effect
         return None
@@ -172,7 +227,7 @@ class CastConfig:
             char = self.cast.get("narrator")
             if char and char.elevenlabs_settings:
                 return dict(char.elevenlabs_settings)
-        name = segment.get("character", "")
+        name = self.canonical(segment.get("character", ""))
         if name in self.cast and self.cast[name].elevenlabs_settings:
             return dict(self.cast[name].elevenlabs_settings)
         return default
@@ -232,11 +287,35 @@ def load_cast(path: str | Path) -> CastConfig:
     cfg.sample_rate = int(defaults.get("sample_rate", DEFAULT_SAMPLE_RATE))
 
     cfg.llm = _merge(DEFAULT_LLM, defaults.get("llm"))
-    cfg.kokoro = _merge(DEFAULT_KOKORO, data.get("kokoro"))
+    if os.environ.get("AUDIOBOOKER_LLM_MODEL"):
+        cfg.llm["model"] = os.environ["AUDIOBOOKER_LLM_MODEL"]
+    cfg.parser = _merge(DEFAULT_PARSER, data.get("parser"))
+    cfg.output = _merge(DEFAULT_OUTPUT, data.get("output"))
+    # A cast file shared between machines should not pin Kokoro's location:
+    # the environment fills in what the file leaves out.
+    kokoro_env = {}
+    if os.environ.get("AUDIOBOOKER_KOKORO_MODEL"):
+        kokoro_env["model"] = os.environ["AUDIOBOOKER_KOKORO_MODEL"]
+    if os.environ.get("AUDIOBOOKER_KOKORO_VOICES"):
+        kokoro_env["voices"] = os.environ["AUDIOBOOKER_KOKORO_VOICES"]
+    cfg.kokoro = _merge(_merge(DEFAULT_KOKORO, kokoro_env), data.get("kokoro"))
     cfg.elevenlabs = _merge(DEFAULT_ELEVENLABS, data.get("elevenlabs"))
     cfg.features = _merge(DEFAULT_FEATURES, data.get("features"))
     cfg.gaps = _merge(DEFAULT_GAPS, data.get("gaps"))
-    cfg.pronunciations = data.get("pronunciations", {}) or {}
+    # A lexicon file shared by every book of a series, merged under the
+    # cast file's own pronunciations (the cast file wins on a clash).
+    cfg.pronunciations = {}
+    lexicon = data.get("pronunciations_file")
+    if lexicon:
+        lex_path = Path(lexicon)
+        if not lex_path.is_absolute():
+            lex_path = p.parent / lex_path
+        if not lex_path.is_file():
+            raise FileNotFoundError(f"{p}: pronunciations_file not found: {lex_path}")
+        with lex_path.open() as lf:
+            lex = yaml.safe_load(lf) or {}
+        cfg.pronunciations.update(lex.get("pronunciations", lex) or {})
+    cfg.pronunciations.update(data.get("pronunciations", {}) or {})
     cfg.effects = data.get("effects", {}) or {}
 
     # Cast members
@@ -257,6 +336,8 @@ def load_cast(path: str | Path) -> CastConfig:
             speed=float(voice_data.get("speed", 1.0)),
             effect=voice_data.get("effect"),
             gender=voice_data.get("gender"),
+            aliases=[str(a) for a in (voice_data.get("aliases") or [])],
+            notes=voice_data.get("notes"),
         )
 
     if "narrator" not in cfg.cast:

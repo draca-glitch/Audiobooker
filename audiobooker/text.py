@@ -6,6 +6,17 @@ import re
 from typing import Any
 
 
+# A line holding only this marker is a scene break. The EPUB ingest writes it,
+# and hand-written chapters may use "***", "* * *", "---" or "#" on a line of
+# their own. The parser turns it into a longer pause, never into speech.
+SCENE_BREAK = "* * *"
+_SCENE_BREAK_LINE = re.compile(r"^\s*(?:(?:\*\s*){3,}|-{3,}|#{1,3})\s*$")
+
+
+def is_scene_break(line: str) -> bool:
+    return bool(_SCENE_BREAK_LINE.match(line))
+
+
 # Common English title / Latin abbreviations we must not expand into "Mr... Smith".
 # The backward walk in _expand_period_keeping_abbrev includes embedded periods,
 # so "i.e" and "e.g" are matched as 3-char tokens ending at the trailing period.

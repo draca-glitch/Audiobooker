@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "audiobooker"
-version = "0.3.0"
+version = "0.4.0"
 description = "Multi-voice audiobook generator: parse a chapter into segments, render with Kokoro and/or ElevenLabs, layer ambient SFX, output a single WAV."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -19,6 +19,8 @@ classifiers = [
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Multimedia :: Sound/Audio :: Speech",
     "Topic :: Text Processing :: Linguistic",
 ]
@@ -37,6 +39,9 @@ dev = ["pytest>=7", "ruff>=0.5"]
 [project.scripts]
 audiobooker = "audiobooker.gen:main"
 audiobooker-assemble = "audiobooker.assemble:main"
+audiobooker-epub = "audiobooker.epub:main"
+audiobooker-cast = "audiobooker.castgen:main"
+audiobooker-book = "audiobooker.book:main"
 audiobooker-mix-sfx = "audiobooker.mix_sfx:main"
 audiobooker-tts = "audiobooker.tts_cli:main"
 audiobooker-sfx-gen = "audiobooker.sfx_gen:main"

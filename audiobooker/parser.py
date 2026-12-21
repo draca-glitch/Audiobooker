@@ -14,8 +14,15 @@ Two opt-in features driven by cast.yaml `features` table:
   - hud_brackets: parse [bracketed] system messages as type=hud
   - entity_italics: parse <!-- voice: NAME --> *italic* as dialogue with that character
 
-Includes robust JSON recovery for truncated/malformed model output, and a
-half-and-half fallback for chapters that exceed the model's output budget.
+Long chapters are parsed in chunks (see chunk_text) with the end of the
+previous chunk passed along as context, so speaker attribution carries over
+a chunk boundary. A line holding only a scene-break marker becomes a longer
+pause, never speech.
+
+Includes robust JSON recovery for truncated/malformed model output. A chunk
+that fails (declined by the model, truncated, content dropped) is retried on
+the fallback model, then split in half; when that fails too the chapter
+fails with ChapterParseError. Text is never dropped silently.
 """
 
 from __future__ import annotations
@@ -26,6 +33,7 @@ import sys
 from typing import Any
 
 from audiobooker.api import LLMClient
+from audiobooker.text import is_scene_break
 
 
 # --- System prompts -----------------------------------------------------
@@ -197,11 +205,41 @@ def _parse_json_with_recovery(content: str) -> list[dict[str, Any]]:
     raise json.JSONDecodeError("no JSON array found in LLM output", content, 0)
 
 
+def _known_block(known: list[tuple[str, list[str]]] | None) -> str:
+    if not known:
+        return ""
+    lines = []
+    for name, aliases in known:
+        lines.append(f"- {name}" + (f" [{', '.join(aliases)}]" if aliases else ""))
+    return (
+        "\n\nKNOWN CHARACTERS. Use exactly these names in the \"character\" field. "
+        "The names in brackets are other names for the same person; always use the "
+        "name before the brackets:\n" + "\n".join(lines) + "\n"
+        "For a speaker who is not in this list, use the name the text gives, or a "
+        "short description (\"Guard\", \"Innkeeper\") when the text gives none, "
+        "and add the \"gender\" field."
+    )
+
+
+def _context_block(context: dict[str, Any] | None) -> str:
+    if not context or not context.get("tail"):
+        return ""
+    speakers = context.get("speakers") or []
+    who = f"\nSpeakers in it, most recent last: {', '.join(speakers)}." if speakers else ""
+    return (
+        "\n\nPREVIOUS TEXT, for context only. It is already parsed: do NOT output "
+        "segments for it. Use it to tell who is speaking when the new text "
+        f"continues a conversation.{who}\n<<<\n{context['tail']}\n>>>"
+    )
+
+
 def _call_parser(
     client: LLMClient,
     text: str,
     features: dict[str, bool],
     engine: str,
+    known: list[tuple[str, list[str]]] | None = None,
+    context: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     system_prompt = build_system_prompt(features, engine)
     extra_reminder = ""
@@ -215,7 +253,8 @@ def _call_parser(
         'REMINDER: Every time you see text between a closing " and an opening ", '
         "that text is NARRATION — a separate narration segment. Never skip it, "
         "never merge the two quoted sections into one dialogue segment."
-        f"{extra_reminder}\n\n{text}"
+        f"{extra_reminder}{_known_block(known)}{_context_block(context)}"
+        f"\n\nTEXT TO PARSE:\n{text}"
     )
     raw = client.chat(system_prompt, user_prompt)
     parsed = _parse_json_with_recovery(raw)
@@ -342,6 +381,137 @@ def postprocess_segments(segments: list[dict[str, Any]]) -> list[dict[str, Any]]
     return deduped
 
 
+# --- Chunking -----------------------------------------------------------
+
+
+class ChapterParseError(RuntimeError):
+    """A part of the chapter could not be parsed on any model.
+
+    Fails the chapter. A whole-book run records it and goes on with the
+    other chapters.
+    """
+
+
+def _has_dialogue(paragraph: str) -> bool:
+    return '"' in paragraph
+
+
+def chunk_text(text: str, target_words: int = 1200) -> list[tuple[str, bool]]:
+    """Split a chapter into (chunk, scene_break_after) pairs.
+
+    Scene-break lines always end a chunk. Inside a scene, paragraphs are
+    gathered up to about target_words; the cut is made at the next boundary
+    where at least one side is pure narration, so a dialogue exchange stays
+    in one chunk. At 1.5 times the target the cut is made regardless.
+    """
+    scenes: list[list[str]] = [[]]
+    block: list[str] = []
+    for line in text.split("\n"):
+        if is_scene_break(line):
+            if block:
+                scenes[-1].append("\n".join(block))
+                block = []
+            if scenes[-1]:
+                scenes.append([])
+        elif not line.strip():
+            if block:
+                scenes[-1].append("\n".join(block))
+                block = []
+        else:
+            block.append(line)
+    if block:
+        scenes[-1].append("\n".join(block))
+    scenes = [sc for sc in scenes if sc]
+
+    chunks: list[tuple[str, bool]] = []
+    for si, paragraphs in enumerate(scenes):
+        last_scene = si == len(scenes) - 1
+        current: list[str] = []
+        words = 0
+        scene_chunks: list[str] = []
+        for i, para in enumerate(paragraphs):
+            current.append(para)
+            words += len(para.split())
+            nxt = paragraphs[i + 1] if i + 1 < len(paragraphs) else None
+            if nxt is None or words < target_words:
+                continue
+            calm = not (_has_dialogue(para) and _has_dialogue(nxt))
+            if calm or words >= target_words * 1.5:
+                scene_chunks.append("\n\n".join(current))
+                current, words = [], 0
+        if current:
+            scene_chunks.append("\n\n".join(current))
+        for ci, chunk in enumerate(scene_chunks):
+            chunks.append((chunk, ci == len(scene_chunks) - 1 and not last_scene))
+    return chunks
+
+
+def _context_after(chunk: str, segments: list[dict[str, Any]]) -> dict[str, Any]:
+    words = chunk.split()
+    speakers: list[str] = []
+    for seg in segments:
+        name = seg.get("character")
+        if seg.get("type") == "dialogue" and name:
+            if name in speakers:
+                speakers.remove(name)
+            speakers.append(name)
+    return {"tail": " ".join(words[-150:]), "speakers": speakers[-4:]}
+
+
+def _parse_piece(
+    piece: str,
+    clients: list[LLMClient],
+    features: dict[str, bool],
+    engine: str,
+    known: list[tuple[str, list[str]]] | None,
+    context: dict[str, Any] | None,
+    depth: int = 0,
+) -> list[dict[str, Any]]:
+    """Parse one piece of text: each model in turn, then the piece in halves."""
+    errors: list[str] = []
+    for client in clients:
+        try:
+            return _call_parser(client, piece, features, engine, known, context)
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"{getattr(client, 'model', 'model')}: {e.__class__.__name__}: {e}")
+            print(f"  Parse attempt failed ({errors[-1]})", file=sys.stderr)
+    first, second = split_chapter(piece)
+    if depth >= 2 or not first.strip() or not second.strip():
+        raise ChapterParseError(
+            f"could not parse a passage of {len(piece.split())} words "
+            f"starting {piece[:80]!r}: " + " | ".join(errors)
+        )
+    print(f"  Splitting the passage in half ({len(piece)} chars)...", file=sys.stderr)
+    seg_a = _parse_piece(first, clients, features, engine, known, context, depth + 1)
+    ctx_b = _context_after(first, seg_a)
+    seg_b = _parse_piece(second, clients, features, engine, known, ctx_b, depth + 1)
+    return seg_a + seg_b
+
+
+def _needs_model(text: str, features: dict[str, bool]) -> bool:
+    """False for pure narration, which can be segmented without a model call."""
+    if '"' in text:
+        return True
+    if features.get("hud_brackets") and "[" in text:
+        return True
+    if features.get("entity_italics") and "<!--" in text:
+        return True
+    return False
+
+
+def _split_paragraphs(segments: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One narration segment per paragraph, so paragraph pauses survive a
+    model that merged several paragraphs into one segment."""
+    out: list[dict[str, Any]] = []
+    for seg in segments:
+        text = str(seg.get("text") or "")
+        if seg.get("type") == "narration" and "\n\n" in text:
+            out.extend({**seg, "text": part.strip()} for part in text.split("\n\n") if part.strip())
+        else:
+            out.append(seg)
+    return out
+
+
 # --- Public entry point -------------------------------------------------
 
 
@@ -350,21 +520,64 @@ def parse_chapter(
     client: LLMClient,
     features: dict[str, bool],
     engine: str = "kokoro",
+    *,
+    known: list[tuple[str, list[str]]] | None = None,
+    alias_map: dict[str, str] | None = None,
+    chunk_words: int = 1200,
+    scene_break_pause: float = 2.5,
+    title_pause: float = 1.2,
+    fallback_client: LLMClient | None = None,
+    on_chunk: Any = None,
 ) -> list[dict[str, Any]]:
-    """Parse chapter into segments. Falls back to half-and-half on failure."""
-    chapter_text = presplit_quotes(chapter_text)
-    try:
-        segments = _call_parser(client, chapter_text, features, engine)
-    except Exception as e:  # noqa: BLE001
-        print(
-            f"  Full-chapter parse failed ({e.__class__.__name__}), splitting in half...",
-            file=sys.stderr,
-        )
-        first_half, second_half = split_chapter(chapter_text)
-        print(f"  Parsing first half ({len(first_half)} chars)...")
-        seg_a = _call_parser(client, first_half, features, engine)
-        print(f"  Parsing second half ({len(second_half)} chars)...")
-        seg_b = _call_parser(client, second_half, features, engine)
-        segments = seg_a + seg_b
-        print(f"  Merged: {len(seg_a)} + {len(seg_b)} = {len(segments)} segments")
-    return postprocess_segments(segments)
+    """Parse a chapter into segments.
+
+    known: cast members as (name, aliases), given to the model so it uses
+    the cast's names. alias_map: lower-cased name or alias -> cast name,
+    applied to the result as a safety net. The last segment before a scene
+    break gets "pause_after" (seconds). on_chunk(done, total) reports
+    progress.
+    """
+    # Typographic double quotes would slip past the quote handling below.
+    chapter_text = chapter_text.replace("\u201c", '"').replace("\u201d", '"')
+    clients = [client] + ([fallback_client] if fallback_client is not None else [])
+    segments: list[dict[str, Any]] = []
+
+    # A chapter heading ("Part One. Sendaria.", "Chapter One.") is announced
+    # on its own, with a pause before the story starts.
+    paragraphs = chapter_text.strip().split("\n\n")
+    while (
+        len(paragraphs) > 1
+        and len(segments) < 3
+        and len(paragraphs[0].split()) <= 8
+        and "\n" not in paragraphs[0].strip()
+        and not is_scene_break(paragraphs[0])
+        and not _needs_model(paragraphs[0], features)
+    ):
+        segments.append({"type": "narration", "text": paragraphs.pop(0).strip(),
+                         "pause_after": float(title_pause)})
+    chapter_text = "\n\n".join(paragraphs)
+
+    chunks = chunk_text(chapter_text, chunk_words)
+    context: dict[str, Any] | None = None
+    for n, (chunk, scene_break_after) in enumerate(chunks, 1):
+        if not _needs_model(chunk, features):
+            # Pure narration: nothing to attribute, so no model call.
+            part = [{"type": "narration", "text": " ".join(para.split())}
+                    for para in chunk.split("\n\n") if para.strip()]
+        else:
+            if len(chunks) > 1:
+                print(f"  Parsing part {n}/{len(chunks)} ({len(chunk.split())} words)...")
+            raw = _parse_piece(presplit_quotes(chunk), clients, features, engine, known, context)
+            part = _split_paragraphs(postprocess_segments(raw))
+        if alias_map:
+            for seg in part:
+                name = seg.get("character")
+                if name and name.strip().lower() in alias_map:
+                    seg["character"] = alias_map[name.strip().lower()]
+        if scene_break_after and part:
+            part[-1]["pause_after"] = float(scene_break_pause)
+        context = _context_after(chunk, part)
+        segments.extend(part)
+        if on_chunk is not None:
+            on_chunk(n, len(chunks))
+    return segments

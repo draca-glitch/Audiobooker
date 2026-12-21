@@ -21,6 +21,9 @@ Manifest format (book.yaml):
         file: out/def456.m4b
       - title: "Chapter 2"
         file: out/ghi789.m4b
+
+Optional keys: series, series_index, cover (image path, embedded as the
+cover), narrator, comment. The EPUB ingest writes all of them but narrator.
 """
 
 from __future__ import annotations
@@ -36,11 +39,15 @@ from pathlib import Path
 import yaml
 
 
-def probe_duration_ms(file_path: str) -> int:
+class AssembleError(RuntimeError):
+    """The book could not be assembled (missing file, ffmpeg failure)."""
+
+
+def probe_duration_ms(file_path: str, ffprobe: str = "ffprobe") -> int:
     """Get the duration of an audio file in milliseconds using ffprobe."""
     result = subprocess.run(
         [
-            "ffprobe", "-v", "quiet",
+            ffprobe, "-v", "quiet",
             "-show_entries", "format=duration",
             "-of", "json",
             file_path,
@@ -48,23 +55,52 @@ def probe_duration_ms(file_path: str) -> int:
         capture_output=True, text=True,
     )
     if result.returncode != 0:
-        raise RuntimeError(f"ffprobe failed on {file_path}: {result.stderr}")
+        raise AssembleError(f"ffprobe failed on {file_path}: {result.stderr}")
     data = json.loads(result.stdout)
     duration_s = float(data["format"]["duration"])
     return int(duration_s * 1000)
 
 
-def build_metadata(chapters: list[dict], book_title: str | None = None, author: str | None = None) -> str:
-    """Build an FFMETADATA1 string with chapter markers and optional book metadata."""
+def _esc(value: object) -> str:
+    """Escape a value for an FFMETADATA1 file."""
+    out = str(value)
+    for ch in ("\\", "=", ";", "#"):
+        out = out.replace(ch, "\\" + ch)
+    return out.replace("\n", "\\\n")
+
+
+def build_metadata(
+    chapters: list[dict],
+    book_title: str | None = None,
+    author: str | None = None,
+    *,
+    series: str | None = None,
+    series_index: str | None = None,
+    narrator: str | None = None,
+    comment: str | None = None,
+) -> str:
+    """Build an FFMETADATA1 string with chapter markers and optional book metadata.
+
+    The series goes into `grouping` as "Series #N", the form audiobook
+    libraries read from an M4B; the MP4 container has no series tag of its
+    own. The narrator goes into `composer`, the usual place for it.
+    """
     lines = [";FFMETADATA1"]
 
     if book_title:
-        lines.append(f"title={book_title}")
+        lines.append(f"title={_esc(book_title)}")
     if author:
-        lines.append(f"artist={author}")
-        lines.append(f"album={book_title or 'Audiobook'}")
-        lines.append(f"album_artist={author}")
+        lines.append(f"artist={_esc(author)}")
+        lines.append(f"album={_esc(book_title or 'Audiobook')}")
+        lines.append(f"album_artist={_esc(author)}")
     lines.append("genre=Audiobook")
+    if series:
+        grouping = f"{series} #{series_index}" if series_index else str(series)
+        lines.append(f"grouping={_esc(grouping)}")
+    if narrator:
+        lines.append(f"composer={_esc(narrator)}")
+    if comment:
+        lines.append(f"comment={_esc(comment)}")
     lines.append("")
 
     cursor_ms = 0
@@ -74,30 +110,41 @@ def build_metadata(chapters: list[dict], book_title: str | None = None, author: 
         lines.append("TIMEBASE=1/1000")
         lines.append(f"START={cursor_ms}")
         lines.append(f"END={cursor_ms + duration_ms}")
-        lines.append(f"title={ch['title']}")
+        lines.append(f"title={_esc(ch['title'])}")
         lines.append("")
         cursor_ms += duration_ms
 
     return "\n".join(lines)
 
 
-def assemble_book(manifest_path: str, output_path: str) -> None:
-    """Assemble per-chapter audio files into a single M4B with chapter markers."""
+def assemble_book(
+    manifest_path: str,
+    output_path: str,
+    *,
+    ffmpeg: str = "ffmpeg",
+    ffprobe: str = "ffprobe",
+    only: list[int] | None = None,
+) -> None:
+    """Assemble per-chapter audio files into a single M4B with chapter markers.
+
+    only: 1-based chapter numbers to include (a sample of the book). Raises
+    AssembleError on a missing file or an ffmpeg failure.
+    """
     manifest = Path(manifest_path)
     if not manifest.is_file():
-        print(f"ERROR: manifest not found: {manifest}", file=sys.stderr)
-        sys.exit(1)
+        raise AssembleError(f"manifest not found: {manifest}")
 
     with manifest.open() as f:
-        book = yaml.safe_load(f)
+        book = yaml.safe_load(f) or {}
 
     book_title = book.get("title")
     author = book.get("author")
-    chapters = book.get("chapters", [])
+    chapters = book.get("chapters", []) or []
+    if only:
+        chapters = [ch for n, ch in enumerate(chapters, 1) if n in set(only)]
 
     if not chapters:
-        print("ERROR: manifest has no chapters listed", file=sys.stderr)
-        sys.exit(1)
+        raise AssembleError("manifest has no chapters listed")
 
     # Resolve file paths relative to the manifest's directory
     manifest_dir = manifest.parent
@@ -107,14 +154,23 @@ def assemble_book(manifest_path: str, output_path: str) -> None:
             ch_path = manifest_dir / ch_path
         ch["resolved_path"] = str(ch_path.resolve())
         if not ch_path.is_file():
-            print(f"ERROR: chapter file not found: {ch_path}", file=sys.stderr)
-            sys.exit(1)
+            raise AssembleError(f"chapter file not found: {ch_path}")
+
+    cover = book.get("cover")
+    cover_path = None
+    if cover:
+        cover_path = Path(cover)
+        if not cover_path.is_absolute():
+            cover_path = manifest_dir / cover_path
+        if not cover_path.is_file():
+            print(f"WARNING: cover not found, leaving it out: {cover_path}", file=sys.stderr)
+            cover_path = None
 
     # Probe durations
     total_duration_ms = 0
     for i, ch in enumerate(chapters):
         print(f"  [{i+1}/{len(chapters)}] Probing {ch['title']}...")
-        ch["duration_ms"] = probe_duration_ms(ch["resolved_path"])
+        ch["duration_ms"] = probe_duration_ms(ch["resolved_path"], ffprobe=ffprobe)
         total_duration_ms += ch["duration_ms"]
         minutes = ch["duration_ms"] / 60000
         print(f"           {minutes:.1f} min")
@@ -126,30 +182,45 @@ def assemble_book(manifest_path: str, output_path: str) -> None:
     with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False) as f:
         concat_path = f.name
         for ch in chapters:
-            f.write(f"file '{ch['resolved_path']}'\n")
+            escaped = ch["resolved_path"].replace("'", "'\\''")
+            f.write(f"file '{escaped}'\n")
 
     # Write ffmpeg metadata file
-    metadata_str = build_metadata(chapters, book_title=book_title, author=author)
+    metadata_str = build_metadata(
+        chapters, book_title=book_title, author=author,
+        series=book.get("series"),
+        series_index=str(book["series_index"]) if book.get("series_index") is not None else None,
+        narrator=book.get("narrator"), comment=book.get("comment"),
+    )
     with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False) as f:
         metadata_path = f.name
         f.write(metadata_str)
+
+    def _command(with_cover: bool) -> list[str]:
+        cmd = [
+            ffmpeg, "-y",
+            "-f", "concat", "-safe", "0", "-i", concat_path,
+            "-i", metadata_path,
+        ]
+        if with_cover:
+            cmd += ["-i", str(cover_path)]
+        cmd += ["-map", "0:a", "-map_metadata", "1", "-map_chapters", "1", "-c:a", "copy"]
+        if with_cover:
+            cmd += ["-map", "2:v", "-c:v", "copy", "-disposition:v:0", "attached_pic"]
+        return cmd + ["-movflags", "+faststart", "-f", "ipod", output_path]
 
     # Assemble: concat + chapter markers, no re-encoding (copy codec).
     # Wrap in try/finally so temp files are always cleaned up, even if
     # ffmpeg itself crashes or the process is killed mid-run.
     print(f"Assembling {output_path}...")
     try:
-        result = subprocess.run(
-            [
-                "ffmpeg", "-y",
-                "-f", "concat", "-safe", "0", "-i", concat_path,
-                "-i", metadata_path,
-                "-map_metadata", "1",
-                "-c:a", "copy",
-                output_path,
-            ],
-            capture_output=True, text=True,
-        )
+        result = subprocess.run(_command(bool(cover_path)), capture_output=True, text=True)
+        if result.returncode != 0 and cover_path:
+            # An image ffmpeg cannot read must not cost the whole book.
+            print(f"WARNING: could not embed the cover {cover_path}, assembling without it",
+                  file=sys.stderr)
+            cover_path = None
+            result = subprocess.run(_command(False), capture_output=True, text=True)
     finally:
         for tmp in (concat_path, metadata_path):
             try:
@@ -158,8 +229,7 @@ def assemble_book(manifest_path: str, output_path: str) -> None:
                 pass
 
     if result.returncode != 0:
-        print(f"ERROR: ffmpeg assemble failed: {result.stderr}", file=sys.stderr)
-        sys.exit(1)
+        raise AssembleError(f"ffmpeg assemble failed: {result.stderr[-2000:]}")
 
     size_mb = Path(output_path).stat().st_size / (1024 * 1024)
     print(f"\nDone: {output_path} ({size_mb:.1f} MB, {total_minutes:.1f} min, {len(chapters)} chapters)")
@@ -167,7 +237,7 @@ def assemble_book(manifest_path: str, output_path: str) -> None:
         print(f"  Title:  {book_title}")
     if author:
         print(f"  Author: {author}")
-    print(f"  Format: M4B with chapter markers")
+    print("  Format: M4B with chapter markers" + (", cover embedded" if cover_path else ""))
 
 
 def main():
@@ -176,9 +246,15 @@ def main():
     )
     parser.add_argument("manifest", help="Path to book manifest YAML (lists chapters in order with titles)")
     parser.add_argument("--output", required=True, help="Output M4B path")
+    parser.add_argument("--ffmpeg", default="ffmpeg", help="Path of the ffmpeg binary")
+    parser.add_argument("--ffprobe", default="ffprobe", help="Path of the ffprobe binary")
     args = parser.parse_args()
 
-    assemble_book(args.manifest, args.output)
+    try:
+        assemble_book(args.manifest, args.output, ffmpeg=args.ffmpeg, ffprobe=args.ffprobe)
+    except AssembleError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

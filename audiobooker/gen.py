@@ -45,13 +45,46 @@ def hash_content(text: str) -> str:
     return hashlib.md5(text.encode()).hexdigest()[:12]
 
 
-def make_llm_client(cfg: CastConfig) -> LLMClient:
+def make_llm_client(cfg: CastConfig, model: str | None = None) -> LLMClient:
     return LLMClient(
         base_url=cfg.llm["base_url"],
-        model=cfg.llm["model"],
+        model=model or cfg.llm["model"],
         api_key=cfg.get_api_key("llm"),
         compat=cfg.llm.get("compat", "anthropic"),
         max_tokens=int(cfg.llm.get("max_tokens", 16384)),
+        effort=cfg.llm.get("effort"),
+    )
+
+
+def make_fallback_client(cfg: CastConfig, client: LLMClient) -> LLMClient | None:
+    """The second model a failed passage is retried on, if one is configured."""
+    fallback = cfg.llm.get("fallback_model")
+    if not fallback or fallback == client.model:
+        return None
+    return client.with_model(fallback)
+
+
+def parse_with_cast(
+    chapter_text: str,
+    cfg: CastConfig,
+    client: LLMClient,
+    parse_engine: str = "kokoro",
+    on_chunk: Any = None,
+) -> list[dict[str, Any]]:
+    """parse_chapter with everything the cast file knows about the characters."""
+    known = [(n, cfg.cast[n].aliases) for n in cfg.character_names()]
+    return parse_chapter(
+        chapter_text,
+        client,
+        cfg.features,
+        engine=parse_engine,
+        known=known,
+        alias_map=cfg.alias_map(),
+        chunk_words=int(cfg.parser.get("chunk_words", 1200)),
+        scene_break_pause=float(cfg.parser.get("scene_break_pause", 2.5)),
+        title_pause=float(cfg.parser.get("title_pause", 1.2)),
+        fallback_client=make_fallback_client(cfg, client),
+        on_chunk=on_chunk,
     )
 
 
@@ -64,7 +97,7 @@ def is_kokoro_segment(seg: dict) -> bool:
     return False
 
 
-def concatenate_wavs(wav_paths: list[str], output_path: str) -> bool:
+def concatenate_wavs(wav_paths: list[str], output_path: str, ffmpeg: str = "ffmpeg") -> bool:
     """Concatenate WAV files using ffmpeg.
 
     All inputs must share a sample rate and channel count. `_render_one`
@@ -85,7 +118,7 @@ def concatenate_wavs(wav_paths: list[str], output_path: str) -> bool:
     try:
         result = subprocess.run(
             [
-                "ffmpeg", "-y", "-f", "concat", "-safe", "0",
+                ffmpeg, "-y", "-f", "concat", "-safe", "0",
                 "-i", list_path, "-c:a", "pcm_s16le", output_path,
             ],
             capture_output=True, text=True,
@@ -102,28 +135,68 @@ def concatenate_wavs(wav_paths: list[str], output_path: str) -> bool:
     return True
 
 
-def reencode_to_aac(wav_path: str, output_path: str, bitrate: str = "64k") -> bool:
+def _has_encoder(ffmpeg: str, encoder: str) -> bool:
+    try:
+        out = subprocess.run([ffmpeg, "-hide_banner", "-encoders"],
+                             capture_output=True, text=True).stdout
+    except OSError:
+        return False
+    return any(line.split()[1:2] == [encoder] for line in out.splitlines() if line.strip())
+
+
+def encoder_problem(output: dict[str, Any]) -> str | None:
+    """Why the configured encode cannot work on this machine, or None.
+
+    Checked before a render starts, so a missing encoder costs seconds and
+    not the hours of rendering that come before the encode.
+    """
+    ffmpeg = output.get("ffmpeg", "ffmpeg")
+    profile = output.get("profile", "lc")
+    if profile not in ("lc", "he"):
+        return f"unknown AAC profile {profile!r} (use lc or he)"
+    codec = "libfdk_aac" if profile == "he" else output.get("codec", "aac")
+    if not _has_encoder(ffmpeg, codec):
+        hint = " HE-AAC needs an ffmpeg built with libfdk_aac." if profile == "he" else ""
+        return (f"{ffmpeg} has no {codec} encoder.{hint} Point --ffmpeg (or output.ffmpeg "
+                f"in the cast file) at a build that has it.")
+    return None
+
+
+def reencode_to_aac(
+    wav_path: str,
+    output_path: str,
+    bitrate: str = "64k",
+    *,
+    codec: str = "aac",
+    profile: str = "lc",
+    channels: int = 2,
+    sample_rate: int | None = None,
+    ffmpeg: str = "ffmpeg",
+) -> bool:
     """Re-encode a WAV file to AAC in an M4B (audiobook) container via ffmpeg.
 
     M4B is the standard audiobook format: same AAC codec and MP4 container as
     M4A, but the .m4b extension tells media players to treat it as an audiobook
     with bookmark support, position resume, and library categorization.
 
-    Produces a stereo AAC file at the specified bitrate. For speech/audiobook
-    content, 64k stereo is more than sufficient and produces files roughly
-    10-15x smaller than the source WAV.
+    profile "lc" is plain AAC and works with ffmpeg's own encoder. profile
+    "he" is HE-AAC v1, which only libfdk_aac can produce, so it needs an
+    ffmpeg built with that encoder (pass its path as `ffmpeg`).
     """
-    result = subprocess.run(
-        [
-            "ffmpeg", "-y",
-            "-i", wav_path,
-            "-c:a", "aac",
-            "-b:a", bitrate,
-            "-ac", "2",       # stereo
-            output_path,
-        ],
-        capture_output=True, text=True,
-    )
+    problem = encoder_problem({"ffmpeg": ffmpeg, "profile": profile, "codec": codec})
+    if problem:
+        print(f"ERROR: {problem}", file=sys.stderr)
+        return False
+    if profile == "he":
+        codec = "libfdk_aac"
+    cmd = [ffmpeg, "-y", "-i", wav_path, "-c:a", codec]
+    if profile == "he":
+        cmd += ["-profile:a", "aac_he"]
+    cmd += ["-b:a", str(bitrate), "-ac", str(int(channels))]
+    if sample_rate:
+        cmd += ["-ar", str(int(sample_rate))]
+    cmd.append(output_path)
+    result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0:
         print(f"ERROR: AAC encode failed: {result.stderr}", file=sys.stderr)
         return False
@@ -230,12 +303,16 @@ def render_segments(
     *,
     force: bool = False,
     workers: int = 1,
+    before_segment: Any = None,
 ) -> list[str]:
     """Render all segments to seg_dir/NNNN.wav, return their paths in order.
 
     Caching: each segment has a sidecar NNNN.meta.json storing a hash of its
     render inputs. On rerun, segments whose hash matches the sidecar are
     skipped. Changing text / voice / cast / effects invalidates the entry.
+
+    before_segment(done, total), when given, runs before every segment that
+    has to be rendered: a whole-book run uses it to pause and to log progress.
 
     Parallelism: ElevenLabs calls are HTTP-bound and parallelize well. Kokoro
     calls are ONNX CPU work and run under a lock (already multi-threaded
@@ -261,6 +338,8 @@ def render_segments(
         prev_seg = segments[i - 1] if i > 0 else None
         next_seg = segments[i + 1] if i < n - 1 else None
         gap_duration = pick_gap(seg, next_seg, prev_seg, cfg.gaps)
+        # A scene break after this segment (set by the parser).
+        gap_duration = max(gap_duration, float(seg.get("pause_after") or 0.0))
 
         effect_spec = cfg.effects.get(plan["effect"]) if plan["effect"] else None
         key = _segment_cache_key(seg, plan, effect_spec, cfg.pronunciations,
@@ -343,7 +422,9 @@ def render_segments(
                         file=sys.stderr,
                     )
     else:
-        for (i, seg, plan, key, gap) in to_render:
+        for done, (i, seg, plan, key, gap) in enumerate(to_render):
+            if before_segment is not None:
+                before_segment(cached_count + done, n)
             try:
                 _, path = _task(i, seg, plan, key, gap)
                 paths[i] = path
@@ -373,7 +454,101 @@ def render_segments(
     return [p for p in paths if p is not None]
 
 
+# --- Chapter audio ------------------------------------------------------
+
+
+def make_engines(cfg: CastConfig, engine: str, threads: int | None = None):
+    """Build the TTS engines an engine choice needs: (kokoro, elevenlabs)."""
+    kokoro: KokoroEngine | None = None
+    el_engine: ElevenLabsEngine | None = None
+    if engine in ("kokoro", "hybrid"):
+        kokoro = KokoroEngine(
+            cfg.kokoro["model"], cfg.kokoro["voices"],
+            cfg.kokoro.get("language", "en-us"),
+            threads=threads or cfg.kokoro.get("threads"),
+        )
+    if engine in ("elevenlabs", "hybrid"):
+        el_engine = ElevenLabsEngine(
+            api_url=cfg.elevenlabs["api_url"],
+            model=cfg.elevenlabs["model"],
+            api_key=cfg.get_api_key("elevenlabs"),
+            output_format=cfg.elevenlabs["output_format"],
+        )
+    return kokoro, el_engine
+
+
+def render_chapter_audio(
+    segments: list[dict[str, Any]],
+    cfg: CastConfig,
+    engine: str,
+    seg_dir: Path,
+    output_path: Path,
+    kokoro: KokoroEngine | None,
+    el_engine: ElevenLabsEngine | None,
+    *,
+    fmt: str = "aac",
+    force: bool = False,
+    workers: int = 1,
+    before_segment: Any = None,
+) -> None:
+    """Segments to one audio file: render, concatenate, encode.
+
+    Raises RuntimeError when a segment, the concatenation or the encode
+    fails. Rendered segments stay cached in seg_dir, so a rerun resumes.
+    """
+    out = cfg.output
+    effects = EffectRegistry(cfg.effects)
+    wav_paths = render_segments(
+        segments, seg_dir, cfg, engine, kokoro, el_engine, effects,
+        force=force, workers=workers, before_segment=before_segment,
+    )
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    wav_output = output_path.with_name(output_path.name + ".concat.wav")
+    if not concatenate_wavs(wav_paths, str(wav_output), ffmpeg=out["ffmpeg"]):
+        raise RuntimeError("concatenating the segments failed")
+    if fmt == "aac":
+        tmp_output = output_path.with_name(output_path.stem + ".part" + output_path.suffix)
+        ok = reencode_to_aac(
+            str(wav_output), str(tmp_output), str(out["bitrate"]),
+            codec=out["codec"], profile=out["profile"],
+            channels=int(out["channels"]), sample_rate=out.get("sample_rate"),
+            ffmpeg=out["ffmpeg"],
+        )
+        wav_output.unlink(missing_ok=True)
+        if not ok:
+            tmp_output.unlink(missing_ok=True)
+            raise RuntimeError("AAC encode failed")
+        os.replace(tmp_output, output_path)
+    else:
+        os.replace(wav_output, output_path)
+
+
 # --- CLI ----------------------------------------------------------------
+
+
+def add_output_args(parser: argparse.ArgumentParser) -> None:
+    """Flags shared by the chapter and the whole-book command."""
+    parser.add_argument("--model", help="LLM model for the parser, overriding the cast file")
+    parser.add_argument("--threads", type=int,
+                        help="Cap on ONNX Runtime threads for Kokoro (default: all cores)")
+    parser.add_argument("--aac-profile", choices=["lc", "he"],
+                        help="AAC profile: lc (default) or he (HE-AAC v1, needs libfdk_aac)")
+    parser.add_argument("--bitrate", help="AAC bitrate, for example 64k or 80k")
+    parser.add_argument("--channels", type=int, choices=[1, 2], help="1 = mono, 2 = stereo")
+    parser.add_argument("--ffmpeg", help="Path of the ffmpeg binary to use")
+
+
+def apply_output_args(cfg: CastConfig, args: argparse.Namespace) -> None:
+    if getattr(args, "model", None):
+        cfg.llm["model"] = args.model
+    if getattr(args, "aac_profile", None):
+        cfg.output["profile"] = args.aac_profile
+    if getattr(args, "bitrate", None):
+        cfg.output["bitrate"] = args.bitrate
+    if getattr(args, "channels", None):
+        cfg.output["channels"] = args.channels
+    if getattr(args, "ffmpeg", None):
+        cfg.output["ffmpeg"] = args.ffmpeg
 
 
 def _validate_output_extension(output: Path, fmt: str) -> None:
@@ -409,7 +584,7 @@ def main():
         "--format",
         choices=["wav", "aac"],
         default="aac",
-        help="Output format: aac (default, 64k stereo M4B audiobook container, "
+        help="Output format: aac (default, M4B audiobook container, "
              "~10-15x smaller) or wav (raw PCM)",
     )
     parser.add_argument(
@@ -432,6 +607,7 @@ def main():
              "in use (HTTP-bound, parallelizes well) and 1 for Kokoro-only "
              "(CPU-bound, already multi-threaded internally).",
     )
+    add_output_args(parser)
     args = parser.parse_args()
 
     chapter_path = Path(args.chapter_file)
@@ -440,6 +616,7 @@ def main():
         sys.exit(1)
 
     cfg = load_cast(args.cast)
+    apply_output_args(cfg, args)
     chapter_text = chapter_path.read_text()
     content_hash = hash_content(chapter_text)
 
@@ -477,7 +654,11 @@ def main():
         client = make_llm_client(cfg)
         parse_engine = "elevenlabs" if args.engine in ("elevenlabs", "hybrid") else "kokoro"
         t0 = time.time()
-        segments = parse_chapter(chapter_text, client, cfg.features, engine=parse_engine)
+        try:
+            segments = parse_with_cast(chapter_text, cfg, client, parse_engine)
+        except Exception as e:  # noqa: BLE001
+            print(f"ERROR: parsing failed: {e}", file=sys.stderr)
+            sys.exit(1)
         print(f"Parsed {len(segments)} segments in {time.time()-t0:.1f}s")
         active_segments_path.write_text(
             json.dumps(segments, indent=2, ensure_ascii=False)
@@ -489,6 +670,11 @@ def main():
         return
 
     # Step 2: render audio
+    if args.format == "aac":
+        problem = encoder_problem(cfg.output)
+        if problem:
+            print(f"ERROR: {problem}", file=sys.stderr)
+            sys.exit(1)
     workers = args.workers
     if workers is None:
         workers = 4 if args.engine in ("elevenlabs", "hybrid") else 1
@@ -496,58 +682,19 @@ def main():
         f"Generating audio ({len(segments)} segments) with engine={args.engine}, "
         f"workers={workers}..."
     )
-    effects = EffectRegistry(cfg.effects)
     seg_dir = output_dir / f"{content_hash}{suffix}-segments"
-
-    kokoro: KokoroEngine | None = None
-    el_engine: ElevenLabsEngine | None = None
-    if args.engine in ("kokoro", "hybrid"):
-        kokoro = KokoroEngine(
-            cfg.kokoro["model"], cfg.kokoro["voices"], cfg.kokoro.get("language", "en-us")
-        )
-    if args.engine in ("elevenlabs", "hybrid"):
-        el_engine = ElevenLabsEngine(
-            api_url=cfg.elevenlabs["api_url"],
-            model=cfg.elevenlabs["model"],
-            api_key=cfg.get_api_key("elevenlabs"),
-            output_format=cfg.elevenlabs["output_format"],
-        )
+    kokoro, el_engine = make_engines(cfg, args.engine, threads=args.threads)
 
     t0 = time.time()
     try:
-        wav_paths = render_segments(
-            segments,
-            seg_dir,
-            cfg,
-            args.engine,
-            kokoro,
-            el_engine,
-            effects,
-            force=args.force,
-            workers=workers,
+        render_chapter_audio(
+            segments, cfg, args.engine, seg_dir, output_path, kokoro, el_engine,
+            fmt=args.format, force=args.force, workers=workers,
         )
     except RuntimeError as e:
         print(f"ERROR: {e}", file=sys.stderr)
         sys.exit(1)
-    print(f"Rendered {len(wav_paths)} WAVs in {time.time()-t0:.1f}s")
-
-    # Step 3: concatenate
-    wav_output = output_dir / f"{content_hash}{suffix}.wav"
-    print("Concatenating...")
-    if not concatenate_wavs(wav_paths, str(wav_output)):
-        sys.exit(1)
-
-    # Step 4: re-encode if requested (default: AAC in M4B audiobook container)
-    if args.format == "aac":
-        print("Re-encoding to AAC M4B (64k stereo)...")
-        if not reencode_to_aac(str(wav_output), str(output_path)):
-            sys.exit(1)
-        # Remove the intermediate WAV to save disk
-        wav_output.unlink(missing_ok=True)
-    else:
-        # WAV output: the concat result is already the final file
-        if wav_output != output_path:
-            wav_output.rename(output_path)
+    print(f"Rendered and encoded in {time.time()-t0:.1f}s")
 
     size_mb = output_path.stat().st_size / (1024 * 1024)
     print(f"Done: {output_path} ({size_mb:.1f} MB)")
