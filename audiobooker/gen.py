@@ -339,7 +339,12 @@ def render_segments(
         next_seg = segments[i + 1] if i < n - 1 else None
         gap_duration = pick_gap(seg, next_seg, prev_seg, cfg.gaps)
         # A scene break after this segment (set by the parser).
-        gap_duration = max(gap_duration, float(seg.get("pause_after") or 0.0))
+        try:
+            pause = float(seg.get("pause_after") or 0.0)
+        except (TypeError, ValueError):
+            pause = 0.0
+        if pause == pause:  # not NaN
+            gap_duration = max(gap_duration, min(pause, 30.0))
 
         effect_spec = cfg.effects.get(plan["effect"]) if plan["effect"] else None
         key = _segment_cache_key(seg, plan, effect_spec, cfg.pronunciations,

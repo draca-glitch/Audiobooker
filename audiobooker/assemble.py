@@ -165,6 +165,13 @@ def assemble_book(
         if not cover_path.is_file():
             print(f"WARNING: cover not found, leaving it out: {cover_path}", file=sys.stderr)
             cover_path = None
+        else:
+            with cover_path.open("rb") as cf:
+                magic = cf.read(8)
+            if not (magic.startswith(b"\xff\xd8\xff") or magic.startswith(b"\x89PNG\r\n\x1a\n")):
+                print(f"WARNING: cover is neither JPEG nor PNG, leaving it out: {cover_path}",
+                      file=sys.stderr)
+                cover_path = None
 
     # Probe durations
     total_duration_ms = 0

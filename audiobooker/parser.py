@@ -259,7 +259,14 @@ def _call_parser(
     raw = client.chat(system_prompt, user_prompt)
     parsed = _parse_json_with_recovery(raw)
     _check_coverage(text, parsed)
-    return parsed
+    # Only these fields are the model's to set; pauses are set by this module.
+    return [
+        {k: v for k, v in seg.items() if k in _SEGMENT_KEYS} if isinstance(seg, dict) else seg
+        for seg in parsed
+    ]
+
+
+_SEGMENT_KEYS = ("type", "text", "character", "gender", "delivery")
 
 
 def _alnum_len(s: str) -> int:

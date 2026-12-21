@@ -76,7 +76,7 @@ def make_epub(path):
         zf.writestr("META-INF/container.xml", container)
         zf.writestr("OEBPS/content.opf", opf)
         zf.writestr("OEBPS/toc.ncx", ncx)
-        zf.writestr("OEBPS/cover.jpg", b"\xff\xd8fakejpeg")
+        zf.writestr("OEBPS/cover.jpg", b"\xff\xd8\xff\xe0fakejpeg")
         for name, content in files.items():
             zf.writestr(f"OEBPS/{name}", content)
     return path
@@ -145,6 +145,20 @@ def test_extract_text_scene_breaks_and_headings():
     paras, heads = extract_text("<body><h1>T</h1><p>a</p><hr/><p>***</p><p>b</p><p>* * *</p></body>")
     assert heads == ["T"]
     assert paras == ["a", SCENE_BREAK, "b"]
+
+
+def test_class_marked_breaks_note_marks_and_entities(tmp_path):
+    paras, _ = extract_text(
+        '<body><p>a[1]</p><p class="softbreak"> </p><p>b</p><p>[12] A note.</p></body>')
+    assert paras == ["a", SCENE_BREAK, "b", "A note."]
+
+    import pytest
+    from audiobooker.epub import read_epub
+    bad = tmp_path / "bad.epub"
+    with zipfile.ZipFile(bad, "w") as zf:
+        zf.writestr("META-INF/container.xml", '<!DOCTYPE c [<!ENTITY a "aaaa">]><container/>')
+    with pytest.raises(Exception, match="entity declarations"):
+        read_epub(bad)
 
 
 def test_helpers():

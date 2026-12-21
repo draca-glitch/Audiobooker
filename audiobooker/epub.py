@@ -91,6 +91,38 @@ _HEADING_TAGS = {"h1", "h2", "h3", "h4", "h5", "h6"}
 _DROP_TAGS = {"script", "style", "head", "nav", "sup", "svg", "figure", "table"}
 _SCENE_RE = re.compile(r"^[\s*#~\u2022\u00b7\u2726\u2756\u25c6\-\u2013\u2014_]{1,40}$")
 _PAGE_CLASS = re.compile(r"page[-_ ]?(num|break|number)|pagenum", re.IGNORECASE)
+_BREAK_CLASS = re.compile(
+    r"soft[-_ ]?break|scene[-_ ]?break|section[-_ ]?break|asterism|ornament|\bspacer\b",
+    re.IGNORECASE,
+)
+_NOTE_MARK = re.compile(r"\s*\[\d{1,3}\]")
+
+# No single file inside a book comes near this; a larger one is an archive
+# built to exhaust memory.
+_MAX_MEMBER_BYTES = 64 * 1024 * 1024
+
+_IMAGE_MAGIC = (
+    (b"\xff\xd8\xff", ".jpg"),
+    (b"\x89PNG\r\n\x1a\n", ".png"),
+)
+
+
+def _read(zf: zipfile.ZipFile, name: str) -> bytes:
+    """Read one member of the EPUB, refusing an absurdly large one."""
+    if zf.getinfo(name).file_size > _MAX_MEMBER_BYTES:
+        raise ValueError(f"{name} in the EPUB is larger than {_MAX_MEMBER_BYTES} bytes")
+    return zf.read(name)
+
+
+def _xml(zf: zipfile.ZipFile, name: str) -> ET.Element:
+    """Parse an XML member. Entity declarations are refused: no EPUB needs
+    them in its package files, and they are how XML bombs are built."""
+    data = _read(zf, name)
+    if b"<!ENTITY" in data:
+        raise ET.ParseError(f"{name}: entity declarations are not accepted")
+    return ET.fromstring(data)
+
+
 _NOTE_CLASS = re.compile(r"note[-_ ]?ref|footnote[-_ ]?(ref|link|marker)", re.IGNORECASE)
 
 
@@ -142,7 +174,7 @@ class _TextExtractor(HTMLParser):
         self._block_is_heading = False
 
     def _flush(self) -> None:
-        text = re.sub(r"\s+", " ", "".join(self._buf)).strip()
+        text = re.sub(r"\s+", " ", _NOTE_MARK.sub("", "".join(self._buf))).strip()
         self._buf = []
         heading = self._block_is_heading
         self._block_is_heading = False
@@ -175,10 +207,11 @@ class _TextExtractor(HTMLParser):
                 self._drop_stack.append(tag)
                 self._drop_depth = 1
             return
-        if tag == "hr":
+        if tag == "hr" or (tag in ("p", "div") and _BREAK_CLASS.search(cls)):
             self._flush()
             self.paragraphs.append((SCENE_BREAK, False))
-            return
+            if tag == "hr":
+                return
         if tag == "br":
             self._buf.append(" ")
             return
@@ -347,8 +380,8 @@ def _read_nav_titles(zf: zipfile.ZipFile, nav_path: str) -> tuple[dict[str, str]
     titles: dict[str, str] = {}
     landmarks: dict[str, str] = {}
     try:
-        root = ET.fromstring(zf.read(nav_path))
-    except (KeyError, ET.ParseError):
+        root = _xml(zf, nav_path)
+    except (KeyError, ValueError, ET.ParseError):
         return titles, landmarks
     for nav in root.iter():
         if _local(nav.tag) != "nav":
@@ -374,8 +407,8 @@ def _read_nav_titles(zf: zipfile.ZipFile, nav_path: str) -> tuple[dict[str, str]
 def _read_ncx_titles(zf: zipfile.ZipFile, ncx_path: str) -> dict[str, str]:
     titles: dict[str, str] = {}
     try:
-        root = ET.fromstring(zf.read(ncx_path))
-    except (KeyError, ET.ParseError):
+        root = _xml(zf, ncx_path)
+    except (KeyError, ValueError, ET.ParseError):
         return titles
     for point in root.iter(f"{{{_NS['ncx']}}}navPoint"):
         label = point.find("ncx:navLabel/ncx:text", _NS)
@@ -390,12 +423,12 @@ def _read_ncx_titles(zf: zipfile.ZipFile, ncx_path: str) -> dict[str, str]:
 def read_epub(path: str | Path, keep_italics: bool = False) -> tuple[Book, zipfile.ZipFile]:
     """Open an EPUB and return its metadata and spine items with extracted text."""
     zf = zipfile.ZipFile(path)
-    container = ET.fromstring(zf.read("META-INF/container.xml"))
+    container = _xml(zf, "META-INF/container.xml")
     rootfile = container.find(".//c:rootfile", _NS)
     if rootfile is None:
         raise ValueError(f"{path}: no rootfile in META-INF/container.xml")
     opf_path = rootfile.attrib["full-path"]
-    opf = ET.fromstring(zf.read(opf_path))
+    opf = _xml(zf, opf_path)
 
     book = Book()
     md = opf.find("opf:metadata", _NS)
@@ -429,6 +462,12 @@ def read_epub(path: str | Path, keep_italics: bool = False) -> tuple[Book, zipfi
             elif prop == "group-position" and text:
                 book.series_index = book.series_index or text
     if book.series_index:
+        # "Book 1 - Title" is a library naming habit, not the title.
+        prefix = re.match(
+            rf"^\s*(?:book|volume|vol\.?)\s*0*{re.escape(str(book.series_index).split('.')[0])}"
+            r"\s*[-:\u2013\u2014]\s*(?=\S)", book.title, re.IGNORECASE)
+        if prefix:
+            book.title = book.title[prefix.end():]
         try:
             f = float(book.series_index)
             book.series_index = str(int(f)) if f == int(f) else str(f)
@@ -477,9 +516,9 @@ def read_epub(path: str | Path, keep_italics: bool = False) -> tuple[Book, zipfi
         if nav_path and entry["href"] == nav_path:
             item.landmark = item.landmark or "toc"
         try:
-            raw = zf.read(entry["href"]).decode("utf-8", errors="replace")
-        except KeyError:
-            item.decision, item.reason = "skip", "file missing from the EPUB"
+            raw = _read(zf, entry["href"]).decode("utf-8", errors="replace")
+        except (KeyError, ValueError) as e:
+            item.decision, item.reason = "skip", f"could not be read from the EPUB ({e})"
             book.items.append(item)
             continue
         item.paragraphs, item.headings = extract_text(raw, keep_italics=keep_italics)
@@ -617,8 +656,11 @@ def ingest(
         )
         while body and body[0] == SCENE_BREAK:
             body.pop(0)
-        if body:
-            body[0] = fix_caps_opening(body[0])
+        # Opening lines set in capitals: the first paragraphs of the chapter
+        # and the first one after a scene break. Speech is left alone.
+        for i, para in enumerate(body):
+            if (i < 3 or body[i - 1] == SCENE_BREAK) and para[:1] not in "\"'\u201c\u2018":
+                body[i] = fix_caps_opening(para)
         if spoken_titles:
             body.insert(0, spoken_title(title))
         if pending_part:
@@ -629,12 +671,14 @@ def ingest(
     cover_file = None
     if book.cover_href:
         try:
-            data = zf.read(book.cover_href)
-            ext = posixpath.splitext(book.cover_href)[1].lower() or ".jpg"
-            cover_file = f"cover{'.jpg' if ext == '.jpeg' else ext}"
+            data = _read(zf, book.cover_href)
+        except (KeyError, ValueError):
+            data = b""
+        # Only a real JPEG or PNG goes on to ffmpeg, named by what it is.
+        ext = next((e for magic, e in _IMAGE_MAGIC if data.startswith(magic)), None)
+        if ext:
+            cover_file = f"cover{ext}"
             (out / cover_file).write_bytes(data)
-        except KeyError:
-            cover_file = None
     zf.close()
 
     manifest: dict[str, Any] = {"title": book.title, "author": book.author}
