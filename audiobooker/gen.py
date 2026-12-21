@@ -113,7 +113,7 @@ def concatenate_wavs(wav_paths: list[str], output_path: str, ffmpeg: str = "ffmp
         return False
 
     list_path = output_path + ".filelist.txt"
-    with open(list_path, "w") as f:
+    with open(list_path, "w", encoding="utf-8") as f:
         for p in wav_paths:
             # Use absolute paths because ffmpeg concat resolves relative paths
             # relative to the file list location, not the working directory.
@@ -125,7 +125,7 @@ def concatenate_wavs(wav_paths: list[str], output_path: str, ffmpeg: str = "ffmp
                 ffmpeg, "-y", "-f", "concat", "-safe", "0",
                 "-i", list_path, "-c:a", "pcm_s16le", output_path,
             ],
-            capture_output=True, text=True,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
         )
     finally:
         try:
@@ -142,7 +142,7 @@ def concatenate_wavs(wav_paths: list[str], output_path: str, ffmpeg: str = "ffmp
 def _has_encoder(ffmpeg: str, encoder: str) -> bool:
     try:
         out = subprocess.run([ffmpeg, "-hide_banner", "-encoders"],
-                             capture_output=True, text=True).stdout
+                             capture_output=True, text=True, encoding="utf-8", errors="replace").stdout
     except OSError:
         return False
     return any(line.split()[1:2] == [encoder] for line in out.splitlines() if line.strip())
@@ -200,7 +200,7 @@ def reencode_to_aac(
     if sample_rate:
         cmd += ["-ar", str(int(sample_rate))]
     cmd.append(output_path)
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if result.returncode != 0:
         print(f"ERROR: AAC encode failed: {result.stderr}", file=sys.stderr)
         return False
@@ -514,7 +514,7 @@ def render_segments(
 
         if not force and seg_path.exists() and meta_path.exists():
             try:
-                existing = json.loads(meta_path.read_text())
+                existing = json.loads(meta_path.read_text(encoding="utf-8"))
                 # Also require the cached file to be at the current target
                 # sample rate; changing cfg.sample_rate should invalidate.
                 if existing.get("key") == key and existing.get("sr") == target_sr:
@@ -579,7 +579,7 @@ def render_segments(
         seg_path = seg_dir / f"{i:04d}.wav"
         meta_path = seg_dir / f"{i:04d}.meta.json"
         sf.write(str(seg_path), samples, sr)
-        meta_path.write_text(json.dumps({"key": key, "sr": sr}))
+        meta_path.write_text(json.dumps({"key": key, "sr": sr}), encoding="utf-8")
 
         with stats_lock:
             stats[f"{plan['engine']}_chars"] += len(seg["text"])
@@ -833,7 +833,7 @@ def main():
 
     cfg = load_cast(args.cast)
     apply_output_args(cfg, args)
-    chapter_text = chapter_path.read_text()
+    chapter_text = chapter_path.read_text(encoding="utf-8")
     content_hash = hash_content(chapter_text)
 
     output_dir = Path(cfg.output_dir).expanduser()
@@ -866,7 +866,7 @@ def main():
     print(f"Parsing chapter: {chapter_path.name} (hash: {content_hash})")
     if active_segments_path.exists() and not args.force:
         print(f"Using cached segments: {active_segments_path}")
-        segments = json.loads(active_segments_path.read_text())
+        segments = json.loads(active_segments_path.read_text(encoding="utf-8"))
     else:
         client = make_llm_client(cfg)
         parse_engine = "elevenlabs" if args.engine in ("elevenlabs", "hybrid") else "kokoro"
@@ -878,7 +878,7 @@ def main():
             sys.exit(1)
         print(f"Parsed {len(segments)} segments in {time.time()-t0:.1f}s")
         active_segments_path.write_text(
-            json.dumps(segments, indent=2, ensure_ascii=False)
+            json.dumps(segments, indent=2, ensure_ascii=False), encoding="utf-8"
         )
         print(f"Segments saved: {active_segments_path}")
 

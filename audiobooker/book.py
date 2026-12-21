@@ -517,7 +517,7 @@ def run(args: argparse.Namespace) -> int:
         done = False
         if out.is_file() and marker.is_file():
             try:
-                done = json.loads(marker.read_text()).get("key") == key
+                done = json.loads(marker.read_text(encoding="utf-8")).get("key") == key
             except json.JSONDecodeError:
                 done = False
         if not done:
@@ -560,7 +560,7 @@ def run(args: argparse.Namespace) -> int:
                 render_failed[n] = f"{e.__class__.__name__}: {e}"
                 log(f"  FAILED chapter {n}: {render_failed[n]}")
                 continue
-            marker.write_text(json.dumps({"key": key}))
+            marker.write_text(json.dumps({"key": key}), encoding="utf-8")
             words_done += len(texts[n].split())
             words_left -= len(texts[n].split())
             rate = words_done / max(1.0, time.time() - started)

@@ -179,7 +179,7 @@ def test_series_cast_keeps_voices_and_adds_only_new_people(tmp_path):
     chapter.write_text(NARR)
     cast = _cast_file(tmp_path)
     result = build_cast(CastClient(), [str(chapter)], cast, log=lambda m: None)
-    data = yaml.safe_load(cast.read_text())
+    data = yaml.safe_load(cast.read_text(encoding="utf-8"))
     assert result["added"] == ["Garion"]
     assert data["cast"]["Belgarath"]["kokoro_voice"] == "bm_george"
     assert data["cast"]["Belgarath"]["aliases"] == ["Mister Wolf", "Old Wolf"]
@@ -250,12 +250,12 @@ def test_whole_book_run_resumes_and_fails_per_chapter(tmp_path, monkeypatch):
     assert sum(c.usage["calls"] for c in clients) == calls_before  # segments came from the cache
     out = work / "Pawn of Prophecy.m4b"
     assert out.is_file() and out.stat().st_size > 0
-    log = (work / "run.log").read_text()
+    log = (work / "run.log").read_text(encoding="utf-8")
     assert "Rendering 3 chapters" in log and "Done:" in log
 
     # A second run has nothing left to render.
     assert book_mod.run(_args(tmp_path, chapters="1-2")) == 0
-    assert "Rendering 0 chapters" in (work / "run.log").read_text()
+    assert "Rendering 0 chapters" in (work / "run.log").read_text(encoding="utf-8")
     assert (work / "Pawn of Prophecy (chapters 1-2).m4b").is_file()
 
     # One chapter that cannot be parsed: the others still go through, no assemble.
@@ -267,7 +267,7 @@ def test_whole_book_run_resumes_and_fails_per_chapter(tmp_path, monkeypatch):
     out.unlink()
     assert book_mod.run(_args(tmp_path, reparse="2")) == 1
     assert not out.exists()
-    assert "chapter 2 failed to parse" in (work / "run.log").read_text()
+    assert "chapter 2 failed to parse" in (work / "run.log").read_text(encoding="utf-8")
 
 
 def test_headings_and_pure_narration_need_no_model_call():
@@ -305,7 +305,7 @@ def test_cast_from_a_character_list_needs_no_model(tmp_path):
     }))
     out = tmp_path / "cast.yaml"
     result = build_cast(None, [], out, characters_file=chars)
-    data = yaml.safe_load(out.read_text())
+    data = yaml.safe_load(out.read_text(encoding="utf-8"))
     assert result["added"] == ["Belgarath", "Polgara", "Durnik"]
     assert data["cast"]["Belgarath"]["aliases"] == ["Mister Wolf", "Old Wolf"]
     voices = [data["cast"][n]["kokoro_voice"] for n in result["added"]]

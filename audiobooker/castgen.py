@@ -91,7 +91,7 @@ def collect_chapters(sources: list[str]) -> list[Path]:
         if p.is_dir():
             manifest = p / "book.yaml"
             if manifest.is_file():
-                book = yaml.safe_load(manifest.read_text()) or {}
+                book = yaml.safe_load(manifest.read_text(encoding="utf-8")) or {}
                 for ch in book.get("chapters", []) or []:
                     if ch.get("text"):
                         files.append(p / ch["text"])
@@ -490,7 +490,7 @@ def main():
         ap.error("give the book directories, or --characters FILE")
     cfg = CastConfig()
     if args.cast and Path(args.cast).is_file():
-        raw = yaml.safe_load(Path(args.cast).read_text()) or {}
+        raw = yaml.safe_load(Path(args.cast).read_text(encoding="utf-8")) or {}
         cfg.llm.update((raw.get("engine_defaults") or {}).get("llm") or {})
     client = None if args.characters else LLMClient(
         base_url=cfg.llm["base_url"], model=args.model or cfg.llm["model"],

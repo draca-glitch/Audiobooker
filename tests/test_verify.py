@@ -238,7 +238,7 @@ def test_render_checks_every_piece_and_reads_the_tag_in_context(cfg, tmp_path):
         ("Five hundred.", "am_fenrir.wav", 7),
         ("Tessa muttered.", "michael_ref.wav", 42),
     ]
-    report = json.loads((seg_dir / "verify-report.json").read_text())
+    report = json.loads((seg_dir / "verify-report.json").read_text(encoding="utf-8"))
     kinds = [(e["kind"], e["text"], e["passed"], e["takes"]) for e in report]
     assert ("tag", "he whispered.", True, 1) in kinds
     assert ("piece", "Five hundred.", True, 2) in kinds
@@ -297,8 +297,9 @@ def test_programs_come_from_the_machine_not_the_cast_file(tmp_path, monkeypatch,
     monkeypatch.delenv("AUDIOBOOKER_FFMPEG", raising=False)
     monkeypatch.delenv("AUDIOBOOKER_FFPROBE", raising=False)
     cfg = load_cast(p)
-    assert os.path.isabs(cfg.output["ffmpeg"]) and cfg.output["ffmpeg"].endswith("ffmpeg")
-    assert os.path.isabs(cfg.output["ffprobe"]) and cfg.output["ffprobe"].endswith("ffprobe")
+    for name in ("ffmpeg", "ffprobe"):  # Windows finds ffmpeg.EXE
+        found = cfg.output[name]
+        assert os.path.isabs(found) and os.path.splitext(os.path.basename(found))[0].lower() == name
     assert cfg.output["bitrate"] == "80k"
     assert "output.ffmpeg in the cast file is no longer read" in capsys.readouterr().err
     monkeypatch.setenv("AUDIOBOOKER_FFMPEG", r"C:\tools\ffmpeg\bin\ffmpeg.exe")
@@ -330,17 +331,19 @@ def test_machine_environment_wins_over_paths_in_the_cast_file(tmp_path, monkeypa
 def test_bare_program_in_the_current_directory_is_not_used(tmp_path, monkeypatch):
     from audiobooker.config import find_program
 
-    planted = tmp_path / "planted-tool"
+    # Windows only runs names with a known extension
+    planted = tmp_path / ("planted-tool.cmd" if os.name == "nt" else "planted-tool")
     planted.write_text("#!/bin/sh\n")
+    same = lambda a, b: os.path.normcase(a) == os.path.normcase(b)
     planted.chmod(0o755)
     monkeypatch.chdir(tmp_path)
     missing = find_program("planted-tool")  # not resolved to the planted file
     assert os.path.isabs(missing) and not os.path.exists(missing)
     monkeypatch.setenv("PATH", os.pathsep.join(["", ".", os.environ["PATH"]]))
     assert find_program("planted-tool") == missing  # "." and "" on the PATH do not count
-    assert find_program("./planted-tool") == str(planted)  # a path this machine named
+    assert same(find_program("./" + planted.name), str(planted))  # a path this machine named
     monkeypatch.setenv("PATH", str(tmp_path))
-    assert find_program("planted-tool") == str(planted)
+    assert same(find_program("planted-tool"), str(planted))
 
 
 def test_network_paths_in_a_cast_file_are_refused(tmp_path):

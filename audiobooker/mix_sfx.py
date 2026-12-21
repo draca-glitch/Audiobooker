@@ -91,7 +91,7 @@ def build_segment_timeline(seg_dir: Path, num_segments: int, sample_rate: int):
 
 
 def mix_chapter(seg_dir: Path, segments_json: Path, sfx_dir: Path, config: dict, sample_rate: int) -> np.ndarray:
-    with open(segments_json) as f:
+    with open(segments_json, encoding="utf-8") as f:
         segments = json.load(f)
 
     num_segs = len(segments)
@@ -233,7 +233,7 @@ def main():
     parser.add_argument("--sample-rate", type=int, default=DEFAULT_SAMPLE_RATE)
     args = parser.parse_args()
 
-    with open(args.config) as f:
+    with open(args.config, encoding="utf-8") as f:
         config = json.load(f)
 
     mixed = mix_chapter(

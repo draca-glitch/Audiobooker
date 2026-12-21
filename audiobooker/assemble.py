@@ -52,7 +52,7 @@ def probe_duration_ms(file_path: str, ffprobe: str = "ffprobe") -> int:
             "-of", "json",
             file_path,
         ],
-        capture_output=True, text=True,
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
     if result.returncode != 0:
         raise AssembleError(f"ffprobe failed on {file_path}: {result.stderr}")
@@ -134,7 +134,7 @@ def assemble_book(
     if not manifest.is_file():
         raise AssembleError(f"manifest not found: {manifest}")
 
-    with manifest.open() as f:
+    with manifest.open(encoding="utf-8") as f:
         book = yaml.safe_load(f) or {}
 
     book_title = book.get("title")
@@ -221,13 +221,13 @@ def assemble_book(
     # ffmpeg itself crashes or the process is killed mid-run.
     print(f"Assembling {output_path}...")
     try:
-        result = subprocess.run(_command(bool(cover_path)), capture_output=True, text=True)
+        result = subprocess.run(_command(bool(cover_path)), capture_output=True, text=True, encoding="utf-8", errors="replace")
         if result.returncode != 0 and cover_path:
             # An image ffmpeg cannot read must not cost the whole book.
             print(f"WARNING: could not embed the cover {cover_path}, assembling without it",
                   file=sys.stderr)
             cover_path = None
-            result = subprocess.run(_command(False), capture_output=True, text=True)
+            result = subprocess.run(_command(False), capture_output=True, text=True, encoding="utf-8", errors="replace")
     finally:
         for tmp in (concat_path, metadata_path):
             try:

@@ -328,7 +328,7 @@ class CastConfig:
 
         env_file = Path.home() / ".audiobooker.env"
         if env_file.exists():
-            for line in env_file.read_text().splitlines():
+            for line in env_file.read_text(encoding="utf-8").splitlines():
                 line = line.strip()
                 if line.startswith(f"{env_var}="):
                     return line.split("=", 1)[1].strip().strip('"').strip("'")
@@ -384,7 +384,7 @@ def load_cast(path: str | Path) -> CastConfig:
     if not p.is_file():
         raise FileNotFoundError(f"cast file not found: {p}")
 
-    with p.open() as f:
+    with p.open(encoding="utf-8") as f:
         data = yaml.safe_load(f) or {}
 
     cfg = CastConfig()
@@ -448,7 +448,7 @@ def load_cast(path: str | Path) -> CastConfig:
             lex_path = p.parent / lex_path
         if not lex_path.is_file():
             raise FileNotFoundError(f"{p}: pronunciations_file not found: {lex_path}")
-        with lex_path.open() as lf:
+        with lex_path.open(encoding="utf-8") as lf:
             lex = yaml.safe_load(lf) or {}
         cfg.pronunciations.update(lex.get("pronunciations", lex) or {})
     cfg.pronunciations.update(data.get("pronunciations", {}) or {})

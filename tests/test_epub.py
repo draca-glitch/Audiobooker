@@ -93,7 +93,7 @@ def test_ingest_orders_by_spine_and_skips_front_matter(tmp_path):
     assert book["series_index"] == "1"
     assert (out / book["cover"]).read_bytes().startswith(b"\xff\xd8")
 
-    report = yaml.safe_load((out / "ingest-manifest.yaml").read_text())
+    report = yaml.safe_load((out / "ingest-manifest.yaml").read_text(encoding="utf-8"))
     decisions = {s["href"].split("/")[-1]: s["decision"] for s in report["spine"]}
     assert decisions == {
         "titlepage.xhtml": "skip", "4.xhtml": "skip", "12.xhtml": "chapter", "13.xhtml": "skip",
@@ -105,8 +105,8 @@ def test_ingest_orders_by_spine_and_skips_front_matter(tmp_path):
 def test_chapter_text_is_cleaned_for_speech(tmp_path):
     out = tmp_path / "book"
     book = ingest(make_epub(tmp_path / "b.epub"), out)
-    prologue = (out / book["chapters"][0]["text"]).read_text()
-    one = (out / book["chapters"][1]["text"]).read_text()
+    prologue = (out / book["chapters"][0]["text"]).read_text(encoding="utf-8")
+    one = (out / book["chapters"][1]["text"]).read_text(encoding="utf-8")
 
     # Running header and heading gone, title spoken once, caps opening in normal case.
     assert prologue.startswith("Prologue.\n\nWhen the world was new")
@@ -127,7 +127,7 @@ def test_part_modes(tmp_path):
     assert [c["title"] for c in as_chapter["chapters"]] == [
         "Prologue", "Part One, Sendaria", "Chapter One", "Chapter Two"]
     dropped = ingest(epub, tmp_path / "d", parts="drop")
-    text = (tmp_path / "d" / dropped["chapters"][1]["text"]).read_text()
+    text = (tmp_path / "d" / dropped["chapters"][1]["text"]).read_text(encoding="utf-8")
     assert text.startswith("Chapter One.")
 
 
@@ -137,7 +137,7 @@ def test_overrides_and_italics(tmp_path):
                   spoken_titles=False)
     titles = [c["title"] for c in book["chapters"]]
     assert "Prologue" not in titles and "Also by David Eddings" in titles
-    one = (tmp_path / "o" / book["chapters"][0]["text"]).read_text()
+    one = (tmp_path / "o" / book["chapters"][0]["text"]).read_text(encoding="utf-8")
     assert "*quietly*" in one and not one.startswith("Chapter One.")
 
 
