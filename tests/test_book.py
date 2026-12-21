@@ -289,3 +289,25 @@ def test_model_merged_paragraphs_are_split_again():
 
     segs = parse_chapter(f"He said [x].\n\n{NARR}\n\n{NARR}", Merging(), {"hud_brackets": True})
     assert len(segs) == 3
+
+
+def test_cast_from_a_character_list_needs_no_model(tmp_path):
+    from audiobooker.castgen import build_cast
+    chars = tmp_path / "characters.yaml"
+    chars.write_text(yaml.safe_dump({
+        "characters": [
+            {"name": "Belgarath", "aliases": ["Mister Wolf", "Old Wolf"], "gender": "male",
+             "age": "old", "lines": "100+", "notes": "gruff"},
+            {"name": "Polgara", "aliases": ["Aunt Pol"], "gender": "female", "lines": "100+"},
+            {"name": "Durnik", "gender": "male", "lines": "20-100"},
+        ],
+        "pronunciations": [{"word": "Polgara", "say": "pole-GAR-ah"}],
+    }))
+    out = tmp_path / "cast.yaml"
+    result = build_cast(None, [], out, characters_file=chars)
+    data = yaml.safe_load(out.read_text())
+    assert result["added"] == ["Belgarath", "Polgara", "Durnik"]
+    assert data["cast"]["Belgarath"]["aliases"] == ["Mister Wolf", "Old Wolf"]
+    voices = [data["cast"][n]["kokoro_voice"] for n in result["added"]]
+    assert len(set(voices)) == 3 and voices[1].startswith(("af_", "bf_"))
+    assert data["pronunciation_candidates"] == {"Polgara": "pole-GAR-ah"}

@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -284,14 +285,52 @@ def assign_voices(
 # --- Writing ------------------------------------------------------------
 
 
+_LINE_BANDS = {"1-5": 3, "5-20": 12, "20-100": 60, "100+": 150}
+
+
+def load_characters(path: str | Path) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    """Read a character list someone (a person or an assistant that read the
+    book) wrote by hand, in place of the model survey.
+
+    The file has `characters:` (name, aliases, gender, age, lines, notes) and
+    optionally `pronunciations:` as a mapping or a list of {word, say}.
+    """
+    data = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+    people = []
+    for c in data.get("characters") or []:
+        if not isinstance(c, dict) or not str(c.get("name") or "").strip():
+            continue
+        lines = c.get("lines", 0)
+        if not isinstance(lines, int):
+            digits = re.findall(r"\d+", str(lines))
+            lines = _LINE_BANDS.get(str(lines).strip(), int(digits[0]) if digits else 0)
+        gender = str(c.get("gender") or "unknown").strip().lower()
+        people.append({
+            "name": str(c["name"]).strip(),
+            "aliases": [str(a).strip() for a in c.get("aliases") or [] if str(a).strip()],
+            "gender": gender if gender in ("male", "female") else "unknown",
+            "age": str(c.get("age") or "unknown").strip().lower(),
+            "lines": lines,
+            "notes": str(c.get("notes") or "").strip(),
+        })
+    people.sort(key=lambda x: -x["lines"])
+    raw = data.get("pronunciations") or {}
+    if isinstance(raw, list):
+        raw = {str(e.get("word") or e.get("name") or ""): str(e.get("say") or e.get("respelling") or "")
+               for e in raw if isinstance(e, dict)}
+    words = {str(k): str(v) for k, v in raw.items() if k and v}
+    return people, words
+
+
 def build_cast(
-    client: LLMClient,
+    client: LLMClient | None,
     sources: list[str],
     out_path: str | Path,
     *,
     base_cast: str | Path | None = None,
     main: int = 12,
     narrator_voice: str = "am_michael",
+    characters_file: str | Path | None = None,
     log=print,
 ) -> dict[str, Any]:
     """Draft a cast file from the books in `sources`, or add to an existing one.
@@ -309,10 +348,14 @@ def build_cast(
         n: [str(a) for a in (v or {}).get("aliases") or []]
         for n, v in cast.items() if n != "narrator" and not n.startswith("_")
     }
-    files = collect_chapters(sources)
-    log(f"Cast survey over {len(files)} chapters with {client.model}...")
-    characters, words = survey(client, files, log=log)
-    people = merge_people(client, characters, existing, log=log)
+    if characters_file:
+        people, words = load_characters(characters_file)
+        log(f"Cast from the character list {characters_file}: {len(people)} characters, no model call")
+    else:
+        files = collect_chapters(sources)
+        log(f"Cast survey over {len(files)} chapters with {client.model}...")
+        characters, words = survey(client, files, log=log)
+        people = merge_people(client, characters, existing, log=log)
 
     known = {_key(n): n for n in existing}
     for n, aliases in existing.items():
@@ -390,7 +433,9 @@ def build_cast(
 
 def main():
     ap = argparse.ArgumentParser(description="Draft or extend a cast.yaml from a book's text")
-    ap.add_argument("sources", nargs="+", help="Book directories (from audiobooker-epub) or chapter files")
+    ap.add_argument("--characters", help="A character list written by hand (YAML) to use in "
+                    "place of the model survey; no API call is made")
+    ap.add_argument("sources", nargs="*", help="Book directories (from audiobooker-epub) or chapter files")
     ap.add_argument("--out", required=True, help="Cast file to write")
     ap.add_argument("--cast", help="Existing cast file to extend (a series cast); its entries are kept")
     ap.add_argument("--main", type=int, default=12,
@@ -399,25 +444,29 @@ def main():
     ap.add_argument("--model", help="LLM model, overriding the default")
     args = ap.parse_args()
 
+    if not args.characters and not args.sources:
+        ap.error("give the book directories, or --characters FILE")
     cfg = CastConfig()
     if args.cast and Path(args.cast).is_file():
         raw = yaml.safe_load(Path(args.cast).read_text()) or {}
         cfg.llm.update((raw.get("engine_defaults") or {}).get("llm") or {})
-    client = LLMClient(
+    client = None if args.characters else LLMClient(
         base_url=cfg.llm["base_url"], model=args.model or cfg.llm["model"],
         api_key=cfg.get_api_key("llm"), compat=cfg.llm.get("compat", "anthropic"),
         max_tokens=int(cfg.llm.get("max_tokens", 16384)), effort=cfg.llm.get("effort"),
     )
     try:
         result = build_cast(client, args.sources, args.out, base_cast=args.cast,
-                            main=args.main, narrator_voice=args.narrator_voice)
+                            main=args.main, narrator_voice=args.narrator_voice,
+                            characters_file=args.characters)
     except FileNotFoundError as e:
         print(f"ERROR: {e}", file=sys.stderr)
         sys.exit(1)
     print(f"Wrote {result['path']}: {len(result['added'])} characters added, "
           f"{result['kept']} kept from before")
-    print(f"LLM usage: {client.usage['input_tokens']} input, "
-          f"{client.usage['output_tokens']} output tokens in {client.usage['calls']} calls")
+    if client:
+        print(f"LLM usage: {client.usage['input_tokens']} input, "
+              f"{client.usage['output_tokens']} output tokens in {client.usage['calls']} calls")
 
 
 if __name__ == "__main__":
