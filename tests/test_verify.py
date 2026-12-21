@@ -305,7 +305,7 @@ def test_programs_come_from_the_machine_not_the_cast_file(tmp_path, monkeypatch,
     monkeypatch.setenv("AUDIOBOOKER_FFMPEG", r"C:\tools\ffmpeg\bin\ffmpeg.exe")
     monkeypatch.setenv("AUDIOBOOKER_FFPROBE", "/opt/ff/ffprobe")
     cfg = load_cast(p)
-    assert cfg.output["ffmpeg"].endswith("ffmpeg.exe") and cfg.output["ffprobe"] == "/opt/ff/ffprobe"
+    assert cfg.output["ffmpeg"].endswith("ffmpeg.exe") and cfg.output["ffprobe"] == os.path.abspath("/opt/ff/ffprobe")
 
 
 def test_machine_environment_wins_over_paths_in_the_cast_file(tmp_path, monkeypatch):
