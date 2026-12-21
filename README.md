@@ -157,11 +157,12 @@ You can absolutely run audiobooker by hand, but the configuration files are exac
 ## Documentation
 
 - **[docs/book.md](docs/book.md)**: from an EPUB to a finished audiobook in one resumable run (ingest, cast draft, QA report, series casts)
+- **[docs/labels.md](docs/labels.md)**: the label method: the text is split locally and a reader only names the speakers, over the API or from files with no API at all
 - **[docs/cast-yaml.md](docs/cast-yaml.md)**: full `cast.yaml` schema reference (engine_defaults, kokoro, elevenlabs, cast, pronunciations, effects, gaps)
 - **[docs/llm-backends.md](docs/llm-backends.md)**: chapter-parser LLM options (Anthropic, Ollama, serverless gateways)
 - **[docs/engines.md](docs/engines.md)**: TTS engines (kokoro, elevenlabs, hybrid), the cost-per-book table, caching
 - **[docs/sfx.md](docs/sfx.md)**: SFX layering, ambient/oneshot config, where to get SFX files, on-demand generation
-- **[docs/cli.md](docs/cli.md)**: full CLI reference for all eight commands
+- **[docs/cli.md](docs/cli.md)**: full CLI reference for all nine commands
 
 ## Supporting audiobooker
 

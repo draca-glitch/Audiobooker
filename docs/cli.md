@@ -1,6 +1,6 @@
 # CLI reference
 
-> All eight commands installed by audiobooker. For the EPUB to audiobook run, see [book.md](book.md).
+> All nine commands installed by audiobooker. For the EPUB to audiobook run, see [book.md](book.md).
 
 ## `audiobooker`
 
@@ -56,6 +56,9 @@ audiobooker-book [book.epub] --workdir DIR [options]
   --update-cast            Add this book's new characters to an existing cast (series)
   --output PATH            Output M4B (default: <workdir>/<title>.m4b)
   --chapters SPEC          Only these chapters, for example 1-3 or 1,4-6
+  --parser {api,labels,external}   api: the model rewrites each chapter as segments (default).
+                           labels: the text is split locally, the model names the speakers.
+                           external: as labels, from files, no model call. See labels.md
   --stop-after {ingest,cast,parse}
   --dry-run                Words, parser calls and an LLM cost estimate; nothing is sent
   --reparse N,N            Parse these chapters again
@@ -67,6 +70,14 @@ audiobooker-book [book.epub] --workdir DIR [options]
   --parts, --min-words, --skip, --include    passed to the ingest
   --model, --threads, --aac-profile, --bitrate, --channels, --ffmpeg    as for `audiobooker`
 ```
+
+## `audiobooker-check`
+
+```
+audiobooker-check WORKDIR [--cast PATH] [--chapters SPEC]
+```
+
+Validates `labels/NNN.labels.json` against the text and the cast, writes the task files, `segments/` and `qa-report.md`. No model is called and nothing is rendered. See [labels.md](labels.md).
 
 ## `audiobooker-epub`
 
@@ -87,6 +98,7 @@ Draft a cast file from a book's text, or add a book's new characters to an exist
 ```
 audiobooker-cast <BOOKDIR>... --out cast.yaml [--cast series.yaml]
                  [--main 12] [--narrator-voice am_michael] [--model ID]
+audiobooker-cast --characters characters.yaml --out cast.yaml      # no model call
 ```
 
 Suggested pronunciations land under `pronunciation_candidates`, which the renderer ignores until you move an entry into `pronunciations`.

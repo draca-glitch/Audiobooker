@@ -214,6 +214,11 @@ def _plan_segment(seg: dict[str, Any], cfg: CastConfig, engine: str) -> dict[str
     """
     if engine == "hybrid":
         active = "kokoro" if is_kokoro_segment(seg) else "elevenlabs"
+        # A cast member with a Kokoro voice and no ElevenLabs voice stays on
+        # Kokoro, so only the characters given an ElevenLabs voice cost credits.
+        member = cfg.cast.get(cfg.canonical(seg.get("character") or ""))
+        if active == "elevenlabs" and member and member.kokoro_voice and not member.elevenlabs_voice:
+            active = "kokoro"
     else:
         active = engine
 

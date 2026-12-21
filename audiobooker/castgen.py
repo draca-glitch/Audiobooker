@@ -259,13 +259,15 @@ def assign_voices(
     """Give every person a "kokoro_voice".
 
     The `main` people with the most lines get a voice nobody else has while
-    such voices last. Everyone after that shares the pool, in turn.
+    such voices last. Everyone after that takes turns over the voices that do
+    not belong to the leading half of them.
     """
     pools = {
         "male": [v for v in MALE_VOICES if have is None or v in have],
         "female": [v for v in FEMALE_VOICES if have is None or v in have],
     }
     used = set(taken)
+    stars: set[str] = set()
     turn = {"male": 0, "female": 0}
     for rank, person in enumerate(people):
         gender = person["gender"] if person["gender"] in pools else "male"
@@ -276,13 +278,33 @@ def assign_voices(
         if rank < main and free:
             person["kokoro_voice"] = free[0]
             used.add(free[0])
+            if rank < max(1, main // 2):
+                stars.add(free[0])
         else:
-            shared = free or pool
+            # Small parts take turns over every voice the leads do not have,
+            # so two minor characters in one scene rarely sound the same.
+            shared = [v for v in pool if v not in stars and v not in taken] or free or pool
             person["kokoro_voice"] = shared[turn[gender] % len(shared)]
             turn[gender] += 1
 
 
 # --- Writing ------------------------------------------------------------
+
+
+def _clean_aliases(raw: list[Any]) -> list[str]:
+    """Names from a hand-written list: "A / B (why)" becomes A and B.
+
+    Only capitalised names are kept. A description ("the old man") or a form
+    of address ("my rabbit") fits more than one person over a book, so it is
+    left to the reader of each scene.
+    """
+    out: list[str] = []
+    for item in raw:
+        for part in re.sub(r"\([^)]*\)", "", str(item)).split(" / "):
+            name = part.strip(" ,;")
+            if name and name[0].isupper() and name not in out:
+                out.append(name)
+    return out
 
 
 _LINE_BANDS = {"1-5": 3, "5-20": 12, "20-100": 60, "100+": 150}
@@ -300,25 +322,45 @@ def load_characters(path: str | Path) -> tuple[list[dict[str, Any]], dict[str, s
     for c in data.get("characters") or []:
         if not isinstance(c, dict) or not str(c.get("name") or "").strip():
             continue
-        lines = c.get("lines", 0)
+        lines = c.get("lines_approx", c.get("lines", 0))
         if not isinstance(lines, int):
             digits = re.findall(r"\d+", str(lines))
             lines = _LINE_BANDS.get(str(lines).strip(), int(digits[0]) if digits else 0)
         gender = str(c.get("gender") or "unknown").strip().lower()
         people.append({
             "name": str(c["name"]).strip(),
-            "aliases": [str(a).strip() for a in c.get("aliases") or [] if str(a).strip()],
+            "aliases": _clean_aliases(c.get("aliases") or []),
             "gender": gender if gender in ("male", "female") else "unknown",
             "age": str(c.get("age") or "unknown").strip().lower(),
             "lines": lines,
             "notes": str(c.get("notes") or "").strip(),
         })
     people.sort(key=lambda x: -x["lines"])
-    raw = data.get("pronunciations") or {}
-    if isinstance(raw, list):
-        raw = {str(e.get("word") or e.get("name") or ""): str(e.get("say") or e.get("respelling") or "")
-               for e in raw if isinstance(e, dict)}
-    words = {str(k): str(v) for k, v in raw.items() if k and v}
+    # A name two characters are both called ("the king", "cousin") tells
+    # nobody apart, so neither keeps it.
+    owners: dict[str, int] = {}
+    for person in people:
+        for a in {_key(x) for x in [person["name"]] + person["aliases"]}:
+            owners[a] = owners.get(a, 0) + 1
+    for person in people:
+        person["aliases"] = [a for a in person["aliases"] if owners[_key(a)] == 1]
+    words: dict[str, str] = {}
+
+    def gather(node: Any) -> None:
+        if isinstance(node, list):
+            for item in node:
+                gather(item)
+        elif isinstance(node, dict):
+            if "word" in node and ("say" in node or "respelling" in node):
+                words[str(node["word"])] = str(node.get("say") or node.get("respelling"))
+                return
+            for k, v in node.items():
+                if isinstance(v, (dict, list)):
+                    gather(v)
+                elif k != "note" and v:
+                    words[str(k)] = str(v)
+
+    gather(data.get("pronunciations") or {})
     return people, words
 
 

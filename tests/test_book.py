@@ -217,7 +217,7 @@ def _args(tmp_path, **over):
     base = dict(
         epub=str(make_epub(tmp_path / "b.epub")), workdir=str(tmp_path / "work"), cast=None,
         update_cast=False, output=None, chapters=None, stop_after=None, dry_run=False,
-        reparse=None, reingest=False, engine="kokoro", nice=False, log=None,
+        reparse=None, reingest=False, engine="kokoro", parser="api", nice=False, log=None,
         narrator_voice="am_michael", main=12, parts="announce", min_words=20, skip=None,
         include=None, model=None, threads=None, aac_profile=None, bitrate=None, channels=1, ffmpeg=None,
     )
@@ -311,3 +311,19 @@ def test_cast_from_a_character_list_needs_no_model(tmp_path):
     voices = [data["cast"][n]["kokoro_voice"] for n in result["added"]]
     assert len(set(voices)) == 3 and voices[1].startswith(("af_", "bf_"))
     assert data["pronunciation_candidates"] == {"Polgara": "pole-GAR-ah"}
+
+
+def test_hybrid_sends_only_characters_with_an_elevenlabs_voice_there(tmp_path):
+    from audiobooker.gen import _plan_segment
+    cast = tmp_path / "cast.yaml"
+    cast.write_text(yaml.safe_dump({"cast": {
+        "narrator": {"kokoro_voice": "am_michael"},
+        "Garion": {"kokoro_voice": "bm_george", "elevenlabs_voice": "voice-id-1"},
+        "Faldor": {"kokoro_voice": "am_liam"},
+    }}))
+    cfg = load_cast(cast)
+    plan = lambda who: _plan_segment({"type": "dialogue", "character": who, "text": "x"},
+                                     cfg, "hybrid")
+    assert plan("Garion")["engine"] == "elevenlabs" and plan("Garion")["voice_id"] == "voice-id-1"
+    assert plan("Faldor") == {"engine": "kokoro", "voice": "am_liam", "speed": 1.0, "effect": None}
+    assert _plan_segment({"type": "narration", "text": "x"}, cfg, "hybrid")["engine"] == "kokoro"

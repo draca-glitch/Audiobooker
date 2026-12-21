@@ -40,7 +40,8 @@ from typing import Any
 
 import yaml
 
-from audiobooker import __version__
+from audiobooker import __version__, label
+from audiobooker.api import RefusalError
 from audiobooker.assemble import AssembleError, assemble_book
 from audiobooker.castgen import build_cast
 from audiobooker.config import CastConfig, load_cast
@@ -202,11 +203,80 @@ def write_qa_report(path: Path, rows: list[dict[str, Any]], failed: dict[int, st
                      f"{qa['unattributed']} lines with no speaker")
         top = ", ".join(f"{n} {c}" for n, c in list(qa["speakers"].items())[:12])
         lines.append(f"- Lines by speaker: {top or 'no dialogue'}")
+        diffs = row.get("differences") or []
+        if diffs:
+            lines.append(f"- The two readings disagree on {len(diffs)} quotes "
+                         "(the first reading is used):")
+            lines += [f"  - quote {d['quote']}, paragraph {d['paragraph']}: {d['first']} / "
+                      f"{d['second']}: \"{d['text']}\"" for d in diffs]
         lines.append("")
     path.write_text("\n".join(lines), encoding="utf-8")
 
 
 # --- The run ------------------------------------------------------------
+
+
+def _cast_for_readers(cfg: CastConfig) -> list[dict[str, Any]]:
+    return [{"name": n, "gender": cfg.cast[n].gender, "aliases": cfg.cast[n].aliases,
+             "notes": cfg.cast[n].notes} for n in cfg.character_names()]
+
+
+LABEL_SYSTEM = ("You attribute the quoted speech of a novel to its speakers. "
+                "You answer with one JSON object and nothing else.")
+
+
+def label_chapter(n: int, title: str, text: str, cfg: CastConfig, labels_dir: Path,
+                  mode: str, client_for, previous_tail: str, log: Log) -> tuple[list, list]:
+    """Segments for one chapter by the label method.
+
+    Writes NNN.task.md. In "external" mode NNN.labels.json must already be
+    there; in "labels" mode a missing one is asked of the model. Returns
+    (segments, differences from a second reading if one exists).
+    """
+    paras = label.split_chapter(text)
+    task = label.build_task(title, paras, _cast_for_readers(cfg), previous_tail)
+    (labels_dir / f"{n:03d}.task.md").write_text(task, encoding="utf-8")
+    answer_path = labels_dir / f"{n:03d}.labels.json"
+    pauses = {"scene_break_pause": float(cfg.parser.get("scene_break_pause", 2.5)),
+              "title_pause": float(cfg.parser.get("title_pause", 1.2))}
+    if answer_path.is_file():
+        try:
+            answer = label.parse_labels_text(answer_path.read_text(encoding="utf-8"))
+        except ValueError as e:
+            raise label.LabelError([f"{answer_path.name} is not valid JSON: {e}"]) from e
+        segments = label.apply_labels(paras, answer, cfg.canonical, **pauses)
+    elif mode == "external":
+        raise FileNotFoundError(
+            f"no labels yet: read labels/{n:03d}.task.md and write labels/{answer_path.name}")
+    else:
+        client = client_for()
+        clients = [client] + ([c for c in [make_fallback_client(cfg, client)] if c])
+        errors = []
+        segments = None
+        for c in clients:
+            log(f"  asking {c.model} who speaks in chapter {n}")
+            try:
+                answer = label.parse_labels_text(c.chat(LABEL_SYSTEM, task))
+                segments = label.apply_labels(paras, answer, cfg.canonical, **pauses)
+            except (ValueError, RefusalError) as e:
+                errors.append(f"{c.model}: {e}")
+                continue
+            answer_path.write_text(json.dumps(answer, indent=1, ensure_ascii=False),
+                                   encoding="utf-8")
+            break
+        if segments is None:
+            raise label.LabelError(errors)
+    second = labels_dir / f"{n:03d}.labels.b.json"
+    differences = []
+    if second.is_file():
+        try:
+            differences = label.compare_labels(
+                paras, answer, label.parse_labels_text(second.read_text(encoding="utf-8")),
+                cfg.canonical)
+        except ValueError as e:
+            differences = [{"quote": 0, "paragraph": 0, "first": "", "second": "",
+                            "text": f"{second.name} could not be read: {e}"}]
+    return segments, differences
 
 
 def _md5(*parts: Any) -> str:
@@ -257,6 +327,17 @@ def run(args: argparse.Namespace) -> int:
         log(f"ERROR: {e}")
         return 1
     texts = {n: (workdir / chapters[n - 1]["text"]).read_text(encoding="utf-8") for n in selected}
+    all_texts = [(workdir / c["text"]).read_text(encoding="utf-8") for c in chapters]
+    profile = label.style_profile(all_texts)
+    (workdir / "style-report.md").write_text(label.profile_markdown(profile), encoding="utf-8")
+    log(f"Speech style: {profile['dialogue_share']:.0%} of the words are quoted speech, "
+        f"{profile['quotes']} quotes, {profile['broken']} paragraphs with damaged quoting; "
+        f"label method fits: {'yes' if profile['fits_labels'] else 'NO'} "
+        f"({workdir / 'style-report.md'})")
+    if args.parser != "api" and not profile["fits_labels"]:
+        log("ERROR: this book does not suit --parser " + args.parser + ": "
+            + "; ".join(profile["reasons"]) + ". Use --parser api for it.")
+        return 1
     if args.stop_after == "ingest":
         log("Stopped after ingest, as asked")
         return 0
@@ -264,6 +345,24 @@ def run(args: argparse.Namespace) -> int:
     cast_path = Path(args.cast) if args.cast else workdir / "cast.yaml"
     need_cast = not cast_path.is_file() or args.update_cast
 
+    if args.dry_run and args.parser == "external":
+        words = sum(len(t.split()) for t in texts.values())
+        log(f"Estimate: {words} words, about {_fmt_duration(words / 155 * 60)} of audio")
+        log("  --parser external: 0 LLM tokens, the labels come from files")
+        log("Dry run: nothing was sent to a model, nothing rendered")
+        return 0
+    if args.dry_run and args.parser == "labels":
+        words = sum(len(t.split()) for t in texts.values())
+        tokens_in = int(words * 1.5) + len(texts) * 2500
+        tokens_out = profile["quotes"] * 14 + len(texts) * 3000
+        log(f"Estimate: {words} words in {len(texts)} label calls, "
+            f"about {_fmt_duration(words / 155 * 60)} of audio")
+        log(f"  Tokens, roughly: {tokens_in:,} in, {tokens_out:,} out (plus the cast survey "
+            "if there is no cast file)")
+        for name, (p_in, p_out) in PRICES.items():
+            log(f"  {name}: about ${tokens_in / 1e6 * p_in + tokens_out / 1e6 * p_out:.2f}")
+        log("Dry run: nothing was sent to the model, nothing rendered")
+        return 0
     if args.dry_run:
         model = args.model
         chunk_words = 1200
@@ -277,7 +376,17 @@ def run(args: argparse.Namespace) -> int:
         return 0
 
     # 2. Cast
-    if need_cast:
+    characters_file = workdir / "characters.yaml"
+    if need_cast and characters_file.is_file():
+        result = build_cast(None, [], cast_path, narrator_voice=args.narrator_voice,
+                            main=args.main, characters_file=characters_file, log=log)
+        log(f"Cast file {cast_path}: {len(result['added'])} characters added, "
+            f"{result['kept']} kept. Review it before a long render.")
+    elif need_cast and args.parser == "external":
+        log(f"ERROR: --parser external makes no model call, so the cast cannot be drafted. "
+            f"Write {characters_file} (see docs/labels.md) or give --cast.")
+        return 1
+    elif need_cast:
         base = CastConfig()
         if cast_path.is_file():
             base = load_cast(cast_path)
@@ -308,7 +417,41 @@ def run(args: argparse.Namespace) -> int:
     parsed: dict[int, list[dict[str, Any]]] = {}
     failed: dict[int, str] = {}
     qa_rows = []
-    for n in selected:
+    labels_dir = workdir / "labels"
+    differences: dict[int, list] = {}
+    if args.parser != "api":
+        labels_dir.mkdir(exist_ok=True)
+
+        def client_for():
+            nonlocal client
+            if client is None:
+                client = make_llm_client(cfg)
+            return client
+
+        for n in selected:
+            title = chapters[n - 1]["title"]
+            tail = " ".join(all_texts[n - 2].split()[-150:]) if n > 1 else ""
+            try:
+                parsed[n], differences[n] = label_chapter(
+                    n, title, texts[n], cfg, labels_dir, args.parser, client_for, tail, log)
+            except (label.LabelError, FileNotFoundError) as e:
+                failed[n] = str(e)
+                log(f"  chapter {n} ({title}): {failed[n]}")
+                continue
+            (seg_dir / f"{n:03d}.json").write_text(
+                json.dumps({"key": "labels", "title": title, "segments": parsed[n]},
+                           indent=1, ensure_ascii=False), encoding="utf-8")
+            qa = chapter_qa(texts[n], parsed[n], cfg)
+            qa_rows.append({"n": n, "title": title, "qa": qa, "differences": differences[n]})
+            top = ", ".join(f"{k} {v}" for k, v in list(qa["speakers"].items())[:8])
+            log(f"  chapter {n} ({title}): labels fit, every word kept. {top}"
+                + (f". Two readings differ on {len(differences[n])} quotes"
+                   if differences[n] else ""))
+        waiting = [n for n, why in failed.items() if why.startswith("no labels yet")]
+        if waiting:
+            log(f"{len(waiting)} chapters wait for labels. The task files are in {labels_dir}; "
+                "the answer format is at the top of each.")
+    for n in selected if args.parser == "api" else []:
         title = chapters[n - 1]["title"]
         key = _md5(texts[n], known, cfg.features, cfg.parser)
         seg_path = seg_dir / f"{n:03d}.json"
@@ -435,7 +578,21 @@ def run(args: argparse.Namespace) -> int:
     return 0
 
 
-def main():
+def check_main():
+    """audiobooker-check: validate the labels of a work directory, no model."""
+    ap = argparse.ArgumentParser(
+        description="Check the labels in a work directory against the text and the cast, "
+                    "write segments and qa-report.md. No model is called, nothing is rendered.")
+    ap.add_argument("workdir")
+    ap.add_argument("--cast", help="Cast file (default: <workdir>/cast.yaml)")
+    ap.add_argument("--chapters", help="Only these chapters, for example 1-3")
+    a = ap.parse_args()
+    sys.exit(main(["--workdir", a.workdir, "--parser", "external", "--stop-after", "parse"]
+                  + (["--cast", a.cast] if a.cast else [])
+                  + (["--chapters", a.chapters] if a.chapters else [])))
+
+
+def main(argv: list[str] | None = None):
     ap = argparse.ArgumentParser(
         description="Turn an EPUB into a finished multi-voice M4B audiobook",
     )
@@ -451,6 +608,11 @@ def main():
                     help="Stop after that stage, to review before going on")
     ap.add_argument("--dry-run", action="store_true",
                     help="Ingest, then print words, parser calls and an LLM cost estimate")
+    ap.add_argument("--parser", choices=["api", "labels", "external"], default="api",
+                    help="api: the model rewrites each chapter as segments. labels: the text "
+                         "is split here and the model only names the speaker of each quote. "
+                         "external: as labels, but the answers come from files in "
+                         "<workdir>/labels and no model is called")
     ap.add_argument("--reparse", help="Chapter numbers to parse again, comma separated")
     ap.add_argument("--reingest", action="store_true", help="Read the EPUB again")
     ap.add_argument("--engine", choices=["kokoro", "elevenlabs", "hybrid"], default="kokoro")
@@ -466,7 +628,9 @@ def main():
     ap.add_argument("--skip", help="Spine indexes the ingest must skip")
     ap.add_argument("--include", help="Spine indexes the ingest must keep")
     add_output_args(ap)
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
+    if argv is not None:
+        return run(args)
     sys.exit(run(args))
 
 
