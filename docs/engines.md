@@ -48,7 +48,7 @@ Start the worker with Chatterbox's interpreter, on the machine with the GPU:
 /path/to/chatterbox/venv/bin/python chatterbox_worker.py --voices-dir voices/
 ```
 
-`chatterbox_worker.py` is one self-contained file in the `audiobooker` package folder; copy it to the GPU machine. It listens on `127.0.0.1:8391` and has no authentication. From another machine, reach it through an SSH tunnel (`ssh -L 8391:127.0.0.1:8391 gpu-host`) and leave `chatterbox.url` at its default, or set `AUDIOBOOKER_CHATTERBOX_URL`.
+`chatterbox_worker.py` is one self-contained file in the `audiobooker` package folder; copy it to the GPU machine. It listens on `127.0.0.1:8391`, answers only requests addressed to a loopback host name and refuses requests from web pages. Binding it to another address requires a token (`--token` or `AUDIOBOOKER_CHATTERBOX_TOKEN`, the same variable on the audiobooker side). From another machine, reach it through an SSH tunnel (`ssh -L 8391:127.0.0.1:8391 gpu-host`) and leave `chatterbox.url` at its default, or set `AUDIOBOOKER_CHATTERBOX_URL`.
 
 A voice is the file name of a clip in the worker's voices folder:
 

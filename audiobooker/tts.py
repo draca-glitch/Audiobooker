@@ -137,8 +137,10 @@ class ChatterboxEngine:
     """
 
     def __init__(self, url: str, seed: int = 42, max_chars: int = 300,
-                 join_pause: float = 0.2, timeout: float = 300.0):
+                 join_pause: float = 0.2, timeout: float = 300.0,
+                 token: str | None = None):
         self.url = url.rstrip("/")
+        self._headers = {"Authorization": f"Bearer {token}"} if token else {}
         self.seed = int(seed)
         self.max_chars = int(max_chars)
         self.join_pause = float(join_pause)
@@ -148,7 +150,7 @@ class ChatterboxEngine:
 
     def _get(self, path: str) -> dict[str, Any]:
         def _call() -> dict[str, Any]:
-            resp = httpx.get(f"{self.url}{path}", timeout=self.timeout)
+            resp = httpx.get(f"{self.url}{path}", headers=self._headers, timeout=self.timeout)
             resp.raise_for_status()
             return resp.json()
 
@@ -192,6 +194,7 @@ class ChatterboxEngine:
             resp = httpx.post(
                 f"{self.url}/synth",
                 json={"text": text, "voice": voice, "seed": self.seed},
+                headers=self._headers,
                 timeout=httpx.Timeout(connect=15.0, read=self.timeout, write=15.0, pool=15.0),
             )
             if resp.status_code == 400:

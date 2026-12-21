@@ -14,16 +14,22 @@ Endpoints:
     POST /synth    {"text": ..., "voice": "mera.wav", "seed": 42} -> audio/wav
 
 A voice is a reference clip (longer than 5 seconds) in the voices folder,
-named by its file name. There is no authentication: the default bind address
-is 127.0.0.1, reach a worker on another machine through an SSH tunnel.
+named by its file name. The default bind address is 127.0.0.1: reach a worker
+on another machine through an SSH tunnel. Requests must name a known host
+(loopback, or the --host address) and must not come from a web page, which
+keeps a browser on the same machine from being used to reach the worker.
+Binding to anything but loopback requires a token (--token or
+AUDIOBOOKER_CHATTERBOX_TOKEN), sent by the client as a bearer token.
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import io
 import json
+import os
 import struct
 import sys
 import threading
@@ -151,9 +157,39 @@ class Synth:
         return wav_bytes(limit_peak(samples), sr), sha
 
 
-def make_handler(synth: Synth):
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def host_name(header: str) -> str:
+    """The host part of a Host header, without port or IPv6 brackets."""
+    header = (header or "").strip().lower()
+    if header.startswith("["):
+        return header[1:].split("]", 1)[0]
+    return header.rsplit(":", 1)[0] if header.count(":") == 1 else header
+
+
+def make_handler(synth: Synth, allowed_hosts: frozenset[str] = LOOPBACK_HOSTS,
+                 token: str | None = None):
     class Handler(BaseHTTPRequestHandler):
         server_version = "audiobooker-chatterbox/1"
+
+        def _refused(self) -> bool:
+            """Answer and return True when the request may not be served."""
+            # A page in a browser can aim a request at a local port (directly,
+            # or through a host name rebound to 127.0.0.1). Such a request
+            # carries the page's Origin or a foreign Host; ours carry neither.
+            if host_name(self.headers.get("Host", "")) not in allowed_hosts:
+                self._json(403, {"error": "unknown Host"})
+                return True
+            if self.headers.get("Origin"):
+                self._json(403, {"error": "requests from web pages are refused"})
+                return True
+            if token is not None:
+                sent = self.headers.get("Authorization", "")
+                if not hmac.compare_digest(sent.encode(), f"Bearer {token}".encode()):
+                    self._json(401, {"error": "missing or wrong token"})
+                    return True
+            return False
 
         def _json(self, code: int, payload: dict) -> None:
             body = json.dumps(payload).encode()
@@ -164,6 +200,8 @@ def make_handler(synth: Synth):
             self.wfile.write(body)
 
         def do_GET(self):  # noqa: N802
+            if self._refused():
+                return
             try:
                 if self.path == "/health":
                     self._json(200, synth.health())
@@ -175,6 +213,12 @@ def make_handler(synth: Synth):
                 self._json(500, {"error": f"{e.__class__.__name__}: {e}"})
 
         def do_POST(self):  # noqa: N802
+            if self._refused():
+                return
+            if (self.headers.get("Content-Type") or "").split(";")[0].strip().lower() \
+                    != "application/json":
+                self._json(415, {"error": "Content-Type must be application/json"})
+                return
             if self.path != "/synth":
                 self._json(404, {"error": "not found"})
                 return
@@ -219,7 +263,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8391)
     ap.add_argument("--device", default="cuda", help="cuda, cuda:0 or cpu")
+    ap.add_argument("--token", default=os.environ.get("AUDIOBOOKER_CHATTERBOX_TOKEN"),
+                    help="Bearer token clients must send. Required unless --host is loopback")
     args = ap.parse_args(argv)
+
+    if host_name(args.host) not in LOOPBACK_HOSTS and not args.token:
+        print("ERROR: --host is not loopback, so a token is required "
+              "(--token or AUDIOBOOKER_CHATTERBOX_TOKEN)", file=sys.stderr)
+        return 1
 
     voices_dir = Path(args.voices_dir).expanduser().resolve()
     if not voices_dir.is_dir():
@@ -230,7 +281,9 @@ def main(argv: list[str] | None = None) -> int:
     info = synth.health()
     print(f"Ready: chatterbox-tts {info['version']}, {info['sample_rate']} Hz, "
           f"{len(list_voices(voices_dir))} voice clips in {voices_dir}", flush=True)
-    server = HTTPServer((args.host, args.port), make_handler(synth))
+    allowed = LOOPBACK_HOSTS | {host_name(args.host)}
+    server = HTTPServer((args.host, args.port),
+                        make_handler(synth, allowed, args.token or None))
     print(f"Listening on http://{args.host}:{args.port}", flush=True)
     try:
         server.serve_forever()

@@ -384,3 +384,51 @@ def test_level_speech_ignores_pauses_and_respects_the_peak():
     assert np.abs(level_speech(tone, 0, 24000)).max() <= 0.95 + 1e-6
     silence = np.zeros(2400, dtype=np.float32)
     assert np.array_equal(level_speech(silence, -23, 24000), silence)
+
+
+# --- Worker request checks ----------------------------------------------
+
+
+def _serve(voices_dir, **kw):
+    server = HTTPServer(("127.0.0.1", 0), worker.make_handler(FakeSynth(voices_dir), **kw))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, f"http://127.0.0.1:{server.server_address[1]}"
+
+
+def test_worker_refuses_foreign_host_origin_and_content_type(voices_dir):
+    import httpx
+
+    server, url = _serve(voices_dir)
+    try:
+        body = {"text": "Hello.", "voice": "alice.wav"}
+        assert httpx.get(f"{url}/health").status_code == 200
+        assert httpx.get(f"{url}/health", headers={"Host": "localhost:1234"}).status_code == 200
+        assert httpx.get(f"{url}/voices", headers={"Host": "evil.example"}).status_code == 403
+        assert httpx.post(f"{url}/synth", json=body,
+                          headers={"Origin": "https://evil.example"}).status_code == 403
+        assert httpx.post(f"{url}/synth", content='{"text":"x","voice":"alice.wav"}',
+                          headers={"Content-Type": "text/plain"}).status_code == 415
+        assert httpx.post(f"{url}/synth", json=body).status_code == 200
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_worker_token(voices_dir):
+    server, url = _serve(voices_dir, token="s3cret")
+    try:
+        with pytest.raises(RuntimeError, match="did not answer"):
+            ChatterboxEngine(url, timeout=5).info()
+        engine = ChatterboxEngine(url, token="s3cret")
+        assert engine.info()["ok"]
+        assert engine.synth("Hello there.", "alice.wav")[1] == 24000
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_worker_wants_a_token_off_loopback(voices_dir, monkeypatch, capsys):
+    monkeypatch.delenv("AUDIOBOOKER_CHATTERBOX_TOKEN", raising=False)
+    assert worker.main(["--voices-dir", str(voices_dir), "--host", "0.0.0.0"]) == 1
+    assert "token is required" in capsys.readouterr().err
+    assert worker.host_name("[::1]:8391") == "::1" and worker.host_name("Localhost:80") == "localhost"

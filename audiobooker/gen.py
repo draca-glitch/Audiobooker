@@ -559,6 +559,8 @@ def make_chatterbox(cfg: CastConfig, engine: str) -> ChatterboxEngine | None:
     return ChatterboxEngine(
         cb["url"], seed=int(cb["seed"]), max_chars=int(cb["max_chars"]),
         join_pause=float(cb["join_pause"]), timeout=float(cb["timeout"]),
+        # Kept out of the cast file, like the other secrets.
+        token=os.environ.get("AUDIOBOOKER_CHATTERBOX_TOKEN") or None,
     )
 
 
