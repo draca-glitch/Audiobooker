@@ -123,6 +123,16 @@ cast:
     cfg.llm["api_key_env"] = "OTHER_KEY"
     monkeypatch.setenv("OTHER_KEY", "other")
     assert cfg.get_api_key("llm") == "other"
+    cfg.llm["api_key_env"] = "ANTHROPIC_API_KEY"
+    with pytest.raises(RuntimeError, match="ANTHROPIC_API_KEY"):
+        cfg.get_api_key("llm")  # the host is bound to another variable
+    cfg.llm["api_key_env"] = "AUDIOBOOKER_CHATTERBOX_TOKEN"
+    monkeypatch.setenv("AUDIOBOOKER_CHATTERBOX_TOKEN", "tok")
+    monkeypatch.setenv("AUDIOBOOKER_TRUSTED_HOSTS", "llm.example")
+    with pytest.raises(RuntimeError, match="CHATTERBOX_TOKEN"):
+        cfg.get_api_key("llm")
+    monkeypatch.setenv("AUDIOBOOKER_TRUSTED_HOSTS", "llm.example=OTHER_KEY")
+    cfg.llm["api_key_env"] = "OTHER_KEY"
     cfg.llm["base_url"] = "http://llm.example/v1"
     with pytest.raises(RuntimeError, match="not https"):
         cfg.get_api_key("llm")

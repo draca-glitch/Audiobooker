@@ -383,14 +383,19 @@ class CastConfig:
         target = urlparse(str(url or default_url))
         host = (target.hostname or "").lower()
         local = host in ("127.0.0.1", "localhost", "::1")
-        trusted: dict[str, str | None] = {}
+        trusted: dict[str, set[str]] = {}
         for entry in os.environ.get("AUDIOBOOKER_TRUSTED_HOSTS", "").split(","):
             name, _, bound = entry.strip().partition("=")
             if name:
-                trusted[name.lower()] = bound.strip() or None
-        usual = env_var == default_var or env_var.startswith("AUDIOBOOKER_")
+                trusted.setdefault(name.strip().lower(), set()).update(
+                    {bound.strip()} if bound.strip() else ())
+        # AUDIOBOOKER_*_API_KEY only: the worker token and the paths are not keys.
+        usual = env_var == default_var or (
+            env_var.startswith("AUDIOBOOKER_") and env_var.endswith("_API_KEY"))
         host_ok = local or host == urlparse(default_url).hostname or host in trusted
-        var_ok = usual or (host in trusted and trusted[host] == env_var)
+        # A host bound to variables gets those and no other.
+        bound_vars = trusted.get(host)
+        var_ok = env_var in bound_vars if bound_vars else usual
         if not (host_ok and var_ok):
             raise RuntimeError(
                 f"The cast file sends the key in {env_var} to {host or url!r}. If that is "
