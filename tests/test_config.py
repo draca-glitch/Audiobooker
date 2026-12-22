@@ -88,3 +88,33 @@ cast:
     monkeypatch.setenv("HOME", str(tmp_path))
     with pytest.raises(RuntimeError, match="ANTHROPIC_API_KEY"):
         cfg.get_api_key("llm")
+
+
+def test_a_key_only_goes_to_a_host_this_machine_knows(tmp_path, monkeypatch):
+    p = _write_cast(tmp_path, """
+cast:
+  narrator:
+    kokoro_voice: am_michael
+""")
+    cfg = load_cast(p)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test-123")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "aws-secret")
+    monkeypatch.delenv("AUDIOBOOKER_TRUSTED_HOSTS", raising=False)
+    # Another variable to the service's own host, or the usual key to another host.
+    cfg.llm["api_key_env"] = "AWS_SECRET_ACCESS_KEY"
+    with pytest.raises(RuntimeError, match="AUDIOBOOKER_TRUSTED_HOSTS"):
+        cfg.get_api_key("llm")
+    cfg.llm["api_key_env"] = "ANTHROPIC_API_KEY"
+    cfg.llm["base_url"] = "https://llm.example/v1"
+    with pytest.raises(RuntimeError, match="llm.example"):
+        cfg.get_api_key("llm")
+    cfg.elevenlabs["api_url"] = "https://voices.example/v1"
+    monkeypatch.setenv("ELEVENLABS_API_KEY", "el-key")
+    with pytest.raises(RuntimeError, match="voices.example"):
+        cfg.get_api_key("elevenlabs")
+    # Named on this machine, or on this machine itself.
+    monkeypatch.setenv("AUDIOBOOKER_TRUSTED_HOSTS", "other.example, LLM.example")
+    assert cfg.get_api_key("llm") == "sk-test-123"
+    monkeypatch.delenv("AUDIOBOOKER_TRUSTED_HOSTS")
+    cfg.llm["base_url"] = "http://localhost:11434/v1"
+    assert cfg.get_api_key("llm") == "sk-test-123"

@@ -53,6 +53,8 @@ engine_defaults:
     max_tokens: 16384
 ```
 
+For a host other than Anthropic's, name it on the machine that runs audiobooker, or the key is not sent: `export AUDIOBOOKER_TRUSTED_HOSTS=inference.do-ai.run` (comma-separated for several). A local server on `localhost` needs no entry.
+
 ```bash
 export DO_GRADIENT_API_KEY="..."
 ```

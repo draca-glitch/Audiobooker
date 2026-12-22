@@ -18,6 +18,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import yaml
 
@@ -363,10 +364,30 @@ class CastConfig:
         """Look up an API key from env, falling back to ~/.audiobooker.env file."""
         if service == "llm":
             env_var = self.llm.get("api_key_env", "ANTHROPIC_API_KEY")
+            url, default_var, default_url = (
+                self.llm.get("base_url"), "ANTHROPIC_API_KEY", DEFAULT_LLM["base_url"])
         elif service == "elevenlabs":
             env_var = self.elevenlabs.get("api_key_env", "ELEVENLABS_API_KEY")
+            url, default_var, default_url = (
+                self.elevenlabs.get("api_url"), "ELEVENLABS_API_KEY",
+                DEFAULT_ELEVENLABS["api_url"])
         else:
             raise ValueError(f"unknown service {service!r}")
+        # The cast file may be someone else's: it names the variable and the
+        # address, so unchecked it could send any secret of this machine to
+        # any host. A key goes to the service's own host, to this machine, or
+        # to a host this machine has named.
+        env_var = str(env_var)
+        host = (urlparse(str(url or default_url)).hostname or "").lower()
+        trusted = {h.strip().lower() for h in
+                   os.environ.get("AUDIOBOOKER_TRUSTED_HOSTS", "").split(",") if h.strip()}
+        own = host == urlparse(default_url).hostname and (
+            env_var == default_var or env_var.startswith("AUDIOBOOKER_"))
+        if not (own or host in ("127.0.0.1", "localhost", "::1") or host in trusted):
+            raise RuntimeError(
+                f"The cast file sends the key in {env_var} to {host or url!r}. If that is "
+                f"meant, add the host to AUDIOBOOKER_TRUSTED_HOSTS on this machine "
+                f"(comma-separated).")
 
         key = os.environ.get(env_var)
         if key:

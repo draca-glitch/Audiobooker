@@ -128,6 +128,10 @@ _MIN_SECONDS_PER_CHAR = 1.0 / 45.0
 _SHORT_TEXT = 40  # below this the ratio says nothing
 
 
+class WorkerDown(RuntimeError):
+    """The Chatterbox worker cannot be reached. Nothing after this can render."""
+
+
 class ChatterboxEngine:
     """Client of the Chatterbox worker (audiobooker/chatterbox_worker.py).
 
@@ -211,9 +215,20 @@ class ChatterboxEngine:
                     detail = resp.text
                 raise RuntimeError(f"Chatterbox worker refused the request: {detail}")
             resp.raise_for_status()
+            sha = resp.headers.get("X-Voice-Sha256")
+            known = (self._voices or {}).get(voice, {}).get("sha256")
+            if sha and known and sha != known:
+                raise RuntimeError(
+                    f"the worker's reference clip {voice!r} changed during the run; "
+                    "start the run again so every segment uses the same clip")
             return resp.content
 
-        data = with_retry(_call, what="chatterbox tts")
+        try:
+            data = with_retry(_call, what="chatterbox tts")
+        except httpx.ConnectError as e:
+            raise WorkerDown(
+                f"Chatterbox worker at {self.url} is not reachable ({e}). Start it and "
+                "rerun; segments already rendered are kept.") from e
         samples, sr = sf.read(io.BytesIO(data), dtype="float32")
         if samples.ndim > 1:
             samples = samples.mean(axis=1)

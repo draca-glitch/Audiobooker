@@ -42,6 +42,7 @@ import yaml
 
 from audiobooker import __version__, label
 from audiobooker.api import RefusalError
+from audiobooker.tts import WorkerDown
 from audiobooker.assemble import AssembleError, assemble_book
 from audiobooker.castgen import build_cast
 from audiobooker.config import CastConfig, load_cast
@@ -308,11 +309,12 @@ def run(args: argparse.Namespace) -> int:
         try:
             os.nice(19)
         except (OSError, AttributeError):  # no os.nice on Windows
-            pass
-        ionice = shutil.which("ionice") if os.name == "posix" else None
-        if ionice:
-            subprocess.run([ionice, "-c3", "-p", str(os.getpid())], capture_output=True)
-        log("Running at the lowest CPU and disk priority")
+            log("--nice does nothing on this system; set the priority in the Task Manager")
+        else:
+            ionice = shutil.which("ionice") if os.name == "posix" else None
+            if ionice:
+                subprocess.run([ionice, "-c3", "-p", str(os.getpid())], capture_output=True)
+            log("Running at the lowest CPU and disk priority")
 
     # 1. Ingest
     manifest_path = workdir / "book.yaml"
@@ -576,6 +578,10 @@ def run(args: argparse.Namespace) -> int:
                     kokoro, el_engine, workers=workers, before_segment=before_segment,
                     chatterbox=chatterbox, verifier=verifier,
                 )
+            except WorkerDown as e:
+                render_failed[n] = str(e)
+                log(f"  STOPPED at chapter {n}: {e}")
+                break
             except Exception as e:  # noqa: BLE001
                 render_failed[n] = f"{e.__class__.__name__}: {e}"
                 log(f"  FAILED chapter {n}: {render_failed[n]}")

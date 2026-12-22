@@ -39,3 +39,6 @@ out/
 *.local.yaml
 *.private.yaml
 .navajo-env
+
+# Local working notes
+CLAUDE.md

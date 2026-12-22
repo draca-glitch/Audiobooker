@@ -37,7 +37,7 @@ import struct
 import sys
 import threading
 import wave
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 MODEL_NAME = "chatterbox-turbo"
@@ -305,7 +305,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--port", type=int, default=8391)
     ap.add_argument("--device", default="cuda", help="cuda, cuda:0 or cpu")
     ap.add_argument("--token", default=os.environ.get("AUDIOBOOKER_CHATTERBOX_TOKEN"),
-                    help="Bearer token clients must send. Required unless --host is loopback")
+                    help="Bearer token clients must send. Required unless --host is loopback. "
+                         "Prefer the environment variable: an argument shows in the process list")
     args = ap.parse_args(argv)
 
     if host_name(args.host) not in LOOPBACK_HOSTS and not args.token:
@@ -323,7 +324,10 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Ready: chatterbox-tts {info['version']}, {info['sample_rate']} Hz, "
           f"{len(list_voices(voices_dir))} voice clips in {voices_dir}", flush=True)
     allowed = LOOPBACK_HOSTS | {host_name(args.host)}
-    server = HTTPServer((args.host, args.port),
+    # A thread per connection, so an idle one holds nothing; the model itself
+    # takes one request at a time (Synth's lock).
+    ThreadingHTTPServer.daemon_threads = True
+    server = ThreadingHTTPServer((args.host, args.port),
                         make_handler(synth, allowed, args.token or None))
     print(f"Listening on http://{args.host}:{args.port}", flush=True)
     try:

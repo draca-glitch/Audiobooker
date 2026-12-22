@@ -592,3 +592,46 @@ def test_an_engine_named_only_in_a_chapter_range_is_set_up(tmp_path):
     assert cfg.names_engine("kokoro") and cfg.uses_engine("kokoro")
     assert cfg.for_chapter(2).cast["Durnik"].pronunciations == {"Algar": "Algarr", "Sendar": "Sendarr"}
     assert cfg.cast["Durnik"].pronunciations == {"Algar": "Algarr"}
+
+
+def test_a_worker_that_is_gone_stops_the_run(cfg, tmp_path):
+    from audiobooker.tts import WorkerDown
+
+    class Dying(FakeChatterbox):
+        def synth_piece(self, text, voice, speed=1.0, seed=None):
+            if len(self.takes) >= 2:
+                raise WorkerDown("Chatterbox worker at http://x is not reachable")
+            return super().synth_piece(text, voice, speed, seed)
+
+    engine = Dying()
+    v = Verifier(FakeWhisper(engine), [42, 7, 99, 1234])
+    seg_dir = tmp_path / "segs"
+    with pytest.raises(WorkerDown):
+        render_segments(SEGMENTS, seg_dir, cfg, "chatterbox", None, None,
+                        EffectRegistry(cfg.effects), chatterbox=engine, verifier=v)
+    # Stopped at the first segment that could not reach it, the earlier one is kept.
+    assert len(engine.takes) == 2
+    assert (seg_dir / "0000.wav").exists() and not (seg_dir / "0002.wav").exists()
+    assert not list(seg_dir.glob("*.tmp*"))
+    report = json.loads((seg_dir / "verify-report.json").read_text(encoding="utf-8"))
+    assert {e["segment"] for e in report} <= {0, 1}
+
+
+def test_the_report_keeps_two_pieces_with_the_same_text(cfg, tmp_path):
+    segments = SEGMENTS + [{"type": "dialogue", "character": "John", "text": "Five hundred."}]
+    wrong = {("Five hundred.", s): "Fine, I'll take it." for s in (42, 7, 99, 1234)}
+    engine = FakeChatterbox(wrong)
+    v = Verifier(FakeWhisper(engine), [42, 7, 99, 1234])
+    seg_dir = tmp_path / "segs"
+    render_segments(segments, seg_dir, cfg, "chatterbox", None, None,
+                    EffectRegistry(cfg.effects), chatterbox=engine, verifier=v)
+    report = json.loads((seg_dir / "verify-report.json").read_text(encoding="utf-8"))
+    differ = [e["segment"] for e in report if e["kind"] == "piece" and not e["passed"]]
+    assert sorted(differ) == [2, 4]
+    # One of them fixed by hand: the other is still in the report.
+    cfg.verify["takes"] = {}
+    segments[4] = {"type": "dialogue", "character": "John", "text": "Six hundred."}
+    render_segments(segments, seg_dir, cfg, "chatterbox", None, None,
+                    EffectRegistry(cfg.effects), chatterbox=engine, verifier=v)
+    report = json.loads((seg_dir / "verify-report.json").read_text(encoding="utf-8"))
+    assert [e["segment"] for e in report if e["kind"] == "piece" and not e["passed"]] == [2]

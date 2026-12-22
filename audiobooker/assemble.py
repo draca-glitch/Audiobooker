@@ -255,12 +255,16 @@ def main():
     )
     parser.add_argument("manifest", help="Path to book manifest YAML (lists chapters in order with titles)")
     parser.add_argument("--output", required=True, help="Output M4B path")
-    parser.add_argument("--ffmpeg", default="ffmpeg", help="Path of the ffmpeg binary")
-    parser.add_argument("--ffprobe", default="ffprobe", help="Path of the ffprobe binary")
+    parser.add_argument("--ffmpeg", default=os.environ.get("AUDIOBOOKER_FFMPEG") or "ffmpeg",
+                        help="Path of the ffmpeg binary")
+    parser.add_argument("--ffprobe", default=os.environ.get("AUDIOBOOKER_FFPROBE") or "ffprobe",
+                        help="Path of the ffprobe binary")
     args = parser.parse_args()
 
     try:
-        assemble_book(args.manifest, args.output, ffmpeg=args.ffmpeg, ffprobe=args.ffprobe)
+        from audiobooker.config import find_program
+        assemble_book(args.manifest, args.output, ffmpeg=find_program(args.ffmpeg),
+                      ffprobe=find_program(args.ffprobe))
     except AssembleError as e:
         print(f"ERROR: {e}", file=sys.stderr)
         sys.exit(1)

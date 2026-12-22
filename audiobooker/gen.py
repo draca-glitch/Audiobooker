@@ -38,6 +38,7 @@ from audiobooker.tts import (
     ChatterboxEngine,
     ElevenLabsEngine,
     KokoroEngine,
+    WorkerDown,
     adjust_settings_for_delivery,
 )
 
@@ -472,8 +473,19 @@ def make_verifier(cfg: CastConfig, engine: str) -> Verifier | None:
                     recheck=recheck, takes=cfg.verify.get("takes") or {})
 
 
-def _write_verify_report(seg_dir: Path, verifier: Verifier) -> None:
-    """Merge this run's checks into seg_dir/verify-report.json and print the count."""
+def _write_atomic(path: Path, text: str) -> None:
+    """Whole file or the old one, never half of it."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _write_verify_report(seg_dir: Path, verifier: Verifier,
+                         rendered: set[int] | None = None) -> None:
+    """Merge this run's checks into seg_dir/verify-report.json and print the count.
+
+    An earlier entry goes when its segment was rendered again; the others
+    still describe the audio in the cache."""
     path = seg_dir / "verify-report.json"
     old: list[dict[str, Any]] = []
     if path.exists():
@@ -482,8 +494,11 @@ def _write_verify_report(seg_dir: Path, verifier: Verifier) -> None:
         except json.JSONDecodeError:
             old = []
     seen = {(e["kind"], e["text"]) for e in verifier.log}
-    merged = [e for e in old if (e.get("kind"), e.get("text")) not in seen] + verifier.log
-    path.write_text(json.dumps(merged, indent=1, ensure_ascii=False), encoding="utf-8")
+    again = rendered or set()
+    merged = [e for e in old
+              if (e["segment"] not in again if "segment" in e
+                  else (e.get("kind"), e.get("text")) not in seen)] + verifier.log
+    _write_atomic(path, json.dumps(merged, indent=1, ensure_ascii=False))
     s = verifier.summary()
     print(f"  Verify: {s['pieces']} pieces checked, {s['retried']} fixed by another seed, "
           f"{s['unresolved']} still differ, {s['chosen']} chosen by hand; tags read in context: "
@@ -618,6 +633,8 @@ def render_segments(
             f"({len(seg['text'])} chars) gap={gap_duration:.2f}s"
         )
 
+        if verifier is not None:
+            verifier.at(i)
         samples, sr = _render_one(
             seg["text"], plan, cfg, kokoro, el_engine, effects,
             kokoro_lock, target_sr, chatterbox, verifier,
@@ -629,18 +646,32 @@ def render_segments(
 
         seg_path = seg_dir / f"{i:04d}.wav"
         meta_path = seg_dir / f"{i:04d}.meta.json"
-        sf.write(str(seg_path), samples, sr)
-        meta_path.write_text(json.dumps({"key": key, "sr": sr}), encoding="utf-8")
+        # A run killed here must not leave half a file under a valid key.
+        tmp_path = seg_dir / f"{i:04d}.tmp.wav"
+        sf.write(str(tmp_path), samples, sr)
+        os.replace(tmp_path, seg_path)
+        _write_atomic(meta_path, json.dumps({"key": key, "sr": sr}))
 
         with stats_lock:
             stats[f"{plan['engine']}_chars"] += len(seg["text"])
         return i, str(seg_path)
 
     failed: list[int] = []
+    down: WorkerDown | None = None
     if workers > 1 and to_render:
+        started = [0]
+
+        def _held(i, seg, plan, key, gap):
+            if before_segment is not None:
+                with stats_lock:
+                    started[0] += 1
+                    at = cached_count + started[0] - 1
+                before_segment(at, n)
+            return _task(i, seg, plan, key, gap)
+
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = {
-                pool.submit(_task, i, seg, plan, key, gap): i
+                pool.submit(_held, i, seg, plan, key, gap): i
                 for (i, seg, plan, key, gap) in to_render
             }
             for fut in as_completed(futures):
@@ -648,6 +679,11 @@ def render_segments(
                 try:
                     i, path = fut.result()
                     paths[i] = path
+                except WorkerDown as e:
+                    down = e
+                    failed.append(idx)
+                    pool.shutdown(wait=False, cancel_futures=True)
+                    break
                 except Exception as e:  # noqa: BLE001
                     failed.append(idx)
                     print(
@@ -661,13 +697,21 @@ def render_segments(
             try:
                 _, path = _task(i, seg, plan, key, gap)
                 paths[i] = path
+            except WorkerDown as e:
+                # Every later segment would wait out the same timeouts.
+                down = e
+                failed.append(i)
+                break
             except Exception as e:  # noqa: BLE001
                 failed.append(i)
                 print(f"  ERROR: segment {i} failed: {e}", file=sys.stderr)
 
     if verifier is not None and verifier.log:
-        _write_verify_report(seg_dir, verifier)
+        _write_verify_report(
+            seg_dir, verifier, {i for (i, *_rest) in to_render if i not in failed})
 
+    if down is not None:
+        raise down
     if failed:
         # A missing segment is a missing sentence in the finished audiobook.
         # Concatenating around it would produce a structurally valid file

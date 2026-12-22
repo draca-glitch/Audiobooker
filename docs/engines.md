@@ -141,3 +141,9 @@ audiobooker caches aggressively, keyed on the MD5 of the chapter text:
 If you edit the chapter file by even one character, the hash changes and everything re-runs. To force re-render of an unchanged chapter, pass `--force`.
 
 Each engine has its own cache suffix (`-el` for ElevenLabs, `-hy` for hybrid) so the three engines do not collide and you can render the same chapter in different engines for comparison.
+
+### When the worker goes away
+
+If the worker cannot be reached, the run stops at that segment with a message, and `audiobooker-book` does not go on to the next chapter. Start the worker and run the same command again: finished segments and chapters are kept. A reference clip that changes on the worker during a run stops it too, since half a chapter in another voice is worse than a stop.
+
+The report describes the audio in the cache. Changing `heard_as`, `tag_threshold` or `recheck_model` does not render anything again, so earlier entries stay as they were judged; `--force` on a chapter judges it afresh.

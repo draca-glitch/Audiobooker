@@ -197,13 +197,21 @@ class Verifier:
         self.takes = {" ".join(str(k).split()): int(v) for k, v in (takes or {}).items()}
         self.log: list[dict[str, Any]] = []
         self._lock = threading.Lock()
+        self._where = threading.local()
 
     def _hear(self, heard: str) -> str:
         for pattern, name in self._heard_as:
             heard = pattern.sub(name, heard)
         return heard
 
+    def at(self, segment: int) -> None:
+        """The segment this thread is rendering, for the report."""
+        self._where.segment = segment
+
     def _note(self, **entry: Any) -> None:
+        segment = getattr(self._where, "segment", None)
+        if segment is not None:
+            entry["segment"] = segment
         with self._lock:
             self.log.append(entry)
 
