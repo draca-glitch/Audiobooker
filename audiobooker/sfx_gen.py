@@ -113,7 +113,7 @@ def main():
     # Resolve API key
     if args.cast:
         cfg = load_cast(args.cast)
-        api_key = cfg.get_api_key("elevenlabs")
+        api_key = cfg.get_api_key("elevenlabs", url=SOUND_GEN_URL)
     else:
         import os
 

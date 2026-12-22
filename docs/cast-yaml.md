@@ -43,7 +43,7 @@ engine_defaults:
 
 `api_key_env` is the **name** of the environment variable to read. audiobooker never stores actual key values in `cast.yaml`. The key is loaded from the env at runtime, with a fallback to `~/.audiobooker.env` if the env var is unset.
 
-A key is only sent to the service's own host (`api.anthropic.com`, `api.elevenlabs.io`), to this machine (`localhost`), or to a host listed in `AUDIOBOOKER_TRUSTED_HOSTS` on this machine (comma-separated host names). A cast file from someone else can name both the variable and the address, so without that list it could send any secret of yours anywhere. To the service's own host only its usual variable or one starting with `AUDIOBOOKER_` is sent.
+A key is only sent to the service's own host (`api.anthropic.com`, `api.elevenlabs.io`), to this machine (`localhost`), or to a host listed in `AUDIOBOOKER_TRUSTED_HOSTS` on this machine, and outside this machine only over https. A cast file from someone else can name both the variable and the address, so without that list it could send any secret of yours anywhere. The variable must be the service's usual one or start with `AUDIOBOOKER_`; any other name is sent only to a host it is bound to in that list: `AUDIOBOOKER_TRUSTED_HOSTS="openrouter.ai=OPENROUTER_API_KEY, other.example"`.
 
 For the full LLM-backend matrix (Anthropic, Ollama, serverless), see [llm-backends.md](llm-backends.md).
 

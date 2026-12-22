@@ -115,6 +115,26 @@ cast:
     # Named on this machine, or on this machine itself.
     monkeypatch.setenv("AUDIOBOOKER_TRUSTED_HOSTS", "other.example, LLM.example")
     assert cfg.get_api_key("llm") == "sk-test-123"
+    # Another variable only where this machine bound it to that host.
+    cfg.llm["api_key_env"] = "AWS_SECRET_ACCESS_KEY"
+    with pytest.raises(RuntimeError, match="AWS_SECRET_ACCESS_KEY"):
+        cfg.get_api_key("llm")
+    monkeypatch.setenv("AUDIOBOOKER_TRUSTED_HOSTS", "llm.example=OTHER_KEY")
+    cfg.llm["api_key_env"] = "OTHER_KEY"
+    monkeypatch.setenv("OTHER_KEY", "other")
+    assert cfg.get_api_key("llm") == "other"
+    cfg.llm["base_url"] = "http://llm.example/v1"
+    with pytest.raises(RuntimeError, match="not https"):
+        cfg.get_api_key("llm")
+    # This machine: the usual variable, never an arbitrary one.
     monkeypatch.delenv("AUDIOBOOKER_TRUSTED_HOSTS")
     cfg.llm["base_url"] = "http://localhost:11434/v1"
+    with pytest.raises(RuntimeError, match="OTHER_KEY"):
+        cfg.get_api_key("llm")
+    cfg.llm["api_key_env"] = "ANTHROPIC_API_KEY"
     assert cfg.get_api_key("llm") == "sk-test-123"
+    # The address the caller sends to is the one checked.
+    cfg.elevenlabs["api_url"] = "http://localhost:1/v1"
+    cfg.elevenlabs["api_key_env"] = "AWS_SECRET_ACCESS_KEY"
+    with pytest.raises(RuntimeError, match="api.elevenlabs.io"):
+        cfg.get_api_key("elevenlabs", url="https://api.elevenlabs.io/v1/sound-generation")
