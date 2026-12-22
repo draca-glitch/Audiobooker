@@ -186,7 +186,8 @@ def assemble_book(
     print(f"\nTotal: {len(chapters)} chapters, {total_minutes:.1f} min")
 
     # Write ffmpeg concat file list
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False) as f:
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False,
+                                     encoding="utf-8") as f:
         concat_path = f.name
         for ch in chapters:
             escaped = ch["resolved_path"].replace("'", "'\\''")
@@ -199,7 +200,8 @@ def assemble_book(
         series_index=str(book["series_index"]) if book.get("series_index") is not None else None,
         narrator=book.get("narrator"), comment=book.get("comment"),
     )
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False) as f:
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False,
+                                     encoding="utf-8") as f:
         metadata_path = f.name
         f.write(metadata_str)
 

@@ -101,13 +101,13 @@ verify:
     "Silk assured her.": 99
 ```
 
-That piece is rendered with seed 99 and not checked. Only the segment that holds it renders again; the chapter is joined from the cache.
+That piece is rendered with seed 99 and used whatever the check says; it is still transcribed, so the report shows what was heard. The choice holds for every piece with exactly that text, in the whole book and in any voice, so use it for a line that occurs once, or one you want changed everywhere. Only segments holding such a piece render again; the rest of the chapter is joined from the cache.
 
 With a small Whisper model most alarms are false ("sighed" heard as "side"). `recheck_model` (or `AUDIOBOOKER_WHISPER_RECHECK_MODEL`) names a larger model that judges a take the first one failed, before another seed is spent. On a machine that runs the large model fast, use it as `whisper_model` and leave this out.
 
 A render with Chatterbox and `verify.enabled` off prints a warning.
 
-Regnal numbers ("Ran Borune V.", "Henry VIII") are spoken as ordinals ("the Fifth") by every engine, and compared that way, since Whisper writes the numeral back. That covers II to XXXIX after a capitalised name; "I" and a lone "X" are left alone, as are "Chapter IV", "World War II" and the like. A middle initial V ("John V. Smith") would be read as a number: respell it in `pronunciations` if a book has one.
+Regnal numbers ("Ran Borune V.", "Henry VIII") are spoken as ordinals ("the Fifth") by every engine, and compared that way, since Whisper writes the numeral back. That covers II to XXXIX after a capitalised name; "I" and a lone "X" are left alone, as are "Chapter IV", "World War II" and the like. A middle initial V ("John V. Smith") would be read as a number, as would "Rocky III". A numeral, or a name with its numeral, that has its own entry in `pronunciations` is left to that entry (`"John V": "John V"` keeps it as written), and `features: {regnal_numerals: false}` switches the rule off for the book. A short piece with a digit in it is judged on its score, since "1954" is read and written back in more than one way.
 
 `tags_in_context` is for a narration tag that starts in lower case right after dialogue ("he whispered."), which sounds odd rendered alone. The narrator reads the last sentence of the dialogue plus the tag as one text, the tag is cut out at the quietest point before its first word, and the cut is checked at `tag_threshold` (0.9) because a cut can lose words. When no take gives a clean cut, the tag is rendered alone as before. Tags that start with a name ("Tessa muttered.") are left as they are. The check covers the words, not how natural the cut sounds.
 

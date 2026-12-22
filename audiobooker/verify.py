@@ -24,13 +24,14 @@ import re
 import subprocess
 import tempfile
 import threading
+import unicodedata
 from pathlib import Path
 from typing import Any, Callable
 
 import numpy as np
 
 from audiobooker.effects import resample
-from audiobooker.text import _ONES, expand_regnal, number_words
+from audiobooker.text import _ONES, expand_regnal, number_words, ordinal_words
 
 Synth = Callable[[str, int], tuple[np.ndarray, int]]
 
@@ -50,8 +51,11 @@ def normalise(text: str) -> str:
     Whisper writes "1800" or "1,800" where the text has "eighteen hundred" or
     the other way round; spelling the digits out removes most of that noise.
     """
-    text = re.sub(r"\d[\d,]*\d|\d", _digits_to_words, expand_regnal(text).lower())
-    return re.sub(r"[^a-z]", "", text)
+    # Accents folded, so "café" and "cafe" are the same letters.
+    text = unicodedata.normalize("NFKD", expand_regnal(text)).lower()
+    text = re.sub(r"\b(\d{1,4})(?:st|nd|rd|th)\b", lambda m: ordinal_words(int(m.group(1))), text)
+    text = re.sub(r"\d[\d,]*\d|\d", _digits_to_words, text)
+    return re.sub(r"[^a-z]", "", re.sub(r"\bok\b", "okay", text))
 
 
 def similarity(text: str, heard: str) -> float:
@@ -205,7 +209,9 @@ class Verifier:
 
     def _passes(self, text: str, heard: str, threshold: float) -> tuple[bool, float]:
         score = similarity(text, heard)
-        if 0 < len(_words(text)) <= self.strict_words:
+        # Not where a number is involved: "1954" is read "nineteen fifty-four"
+        # and written back either way, which says nothing about the take.
+        if 0 < len(_words(text)) <= self.strict_words and not re.search(r"\d", text + heard):
             return normalise(text) == normalise(heard), score
         return score >= threshold, score
 
@@ -232,9 +238,12 @@ class Verifier:
         sometimes only Whisper mishearing a name or a one-second line."""
         forced = self.forced_seed(text)
         if forced is not None:
+            # Used whatever the check says, but still heard and scored, so the
+            # report shows what was chosen.
             samples, sr = synth(text, forced)
-            self._note(kind="piece", text=text, heard="", score=None, seed=forced,
-                       takes=1, passed=True, chosen=True)
+            ok, score, heard = self._judge(text, samples, sr, self.threshold)
+            self._note(kind="piece", text=text, heard=heard, score=round(score, 3),
+                       seed=forced, takes=1, passed=True, chosen=True, checks=ok)
             return samples, sr
         best: tuple[float, np.ndarray, int, str, int] | None = None
         errors: list[str] = []
@@ -254,13 +263,16 @@ class Verifier:
                 self._note(kind="piece", text=text, heard=heard, score=round(score, 3),
                            seed=seed, takes=n, passed=True)
                 return samples, sr
-            gone = set(_words(text)) - set(_words(heard))
+            said = normalise(heard)
+            gone = {w for w in _words(text) if w not in said}
             missing = gone if missing is None else missing & gone
         if best is None:
             raise RuntimeError(f"every take was cut off ({errors[-1]}): {text[:60]!r}")
         # A word no take got right is the engine's reading of that spelling,
         # which another seed will not change: it needs a respelling.
-        suspect = sorted(w for w in text.split() if normalise(w) in (missing or ()))
+        # Only when every seed gave a take to compare.
+        suspect = [] if errors else sorted(
+            {w for w in text.split() if normalise(w) in (missing or ())})
         self._note(kind="piece", text=text, heard=best[3], score=round(best[0], 3),
                    seed=best[4], takes=len(self.seeds), passed=False, suspect=suspect)
         return best[1], best[2]

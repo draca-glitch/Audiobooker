@@ -204,6 +204,8 @@ def make_handler(synth: Synth, allowed_hosts: frozenset[str] = LOOPBACK_HOSTS,
                  token: str | None = None):
     class Handler(BaseHTTPRequestHandler):
         server_version = "audiobooker-chatterbox/1"
+        # A connection that sends nothing must not hold the worker.
+        timeout = 30
 
         def _refused(self) -> bool:
             """Answer and return True when the request may not be served."""

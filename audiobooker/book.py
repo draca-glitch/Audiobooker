@@ -286,7 +286,10 @@ def label_chapter(n: int, title: str, text: str, cfg: CastConfig, labels_dir: Pa
         except ValueError as e:
             differences = [{"quote": 0, "paragraph": 0, "first": "", "second": "",
                             "text": f"{second.name} could not be read: {e}"}]
-    names = {**cfg.alias_map(), **{n.lower(): n for n in cfg.character_names()}}
+    names = {n: n for n in cfg.character_names()}
+    for n in cfg.character_names():
+        for alias in cfg.cast[n].aliases:
+            names.setdefault(str(alias), n)
     return segments, differences, label.named_speaker_conflicts(paras, answer, names)
 
 
@@ -515,7 +518,10 @@ def run(args: argparse.Namespace) -> int:
     # What a chapter's audio depends on besides its segments. For Chatterbox
     # that includes the reference clips themselves and the model version, so
     # a new clip under an old file name renders the chapters again.
-    key_parts: list[Any] = [hashlib.md5(cast_bytes).hexdigest(), cfg.output, args.engine]
+    # Also what the cast file only points at: the series lexicon, and where
+    # this machine keeps Kokoro.
+    key_parts: list[Any] = [hashlib.md5(cast_bytes).hexdigest(), cfg.output, args.engine,
+                            cfg.pronunciations, cfg.kokoro, cfg.sample_rate]
     if chatterbox is not None:
         try:
             key_parts += [chatterbox.voices(), chatterbox.model_version()]

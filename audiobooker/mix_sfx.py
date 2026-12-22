@@ -218,7 +218,7 @@ def _limit(audio: np.ndarray, sample_rate: int, ceiling: float = 0.95,
 
     limited = audio * gain
     reduction_db = 20 * np.log10(peak / ceiling)
-    print(f"  Limiter: peak {peak:.3f} → {ceiling} ({reduction_db:.1f} dB reduction on peaks only)")
+    print(f"  Limiter: peak {peak:.3f} -> {ceiling} ({reduction_db:.1f} dB reduction on peaks only)")
 
     return limited
 

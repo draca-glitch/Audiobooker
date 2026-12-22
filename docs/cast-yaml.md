@@ -282,7 +282,7 @@ cast:
 
 `chapters` gives a character other values for a range of chapters: a boy who grows up, a voice that changes after an injury. A range is `"3"`, `"1-3"`, `"4-"` (from 4 on), `"-3"`, or several with commas; when two ranges hold a chapter the later one wins. It may set `kokoro_voice`, `elevenlabs_voice`, `elevenlabs_settings`, `chatterbox_voice`, `engine`, `speed`, `effect` and `pronunciations`. The numbers are the ones `audiobooker-book --chapters` uses (the position in `book.yaml`, so a prologue is chapter 1). For a single chapter rendered with `audiobooker`, pass `--chapter N`.
 
-`pronunciations` on an entry are respellings for that voice alone, laid over the book's and the engine's.
+`pronunciations` on an entry are respellings for that voice alone, laid over the book's and the engine's; those in a `chapters` range are laid over the entry's own.
 
 ### Programs come from the machine, not the cast file (0.6.0)
 

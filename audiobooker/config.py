@@ -141,6 +141,8 @@ DEFAULT_VERIFY = {
 DEFAULT_FEATURES = {
     "hud_brackets": False,
     "entity_italics": False,
+    # Speak a Roman numeral after a name as an ordinal ("Henry V" -> "the Fifth").
+    "regnal_numerals": True,
 }
 
 
@@ -229,6 +231,9 @@ class CastConfig:
             for spec, override in member.chapters.items():
                 if chapter_in(spec, n):
                     values.update(override)
+                    if "pronunciations" in override:
+                        values["pronunciations"] = {**member.pronunciations,
+                                                    **override["pronunciations"]}
             if values:
                 changed[name] = dataclasses.replace(member, **values)
         if not changed:
@@ -300,9 +305,19 @@ class CastConfig:
         return self.cast.get(f"_{gender}_fallback") or self.cast.get(f"_{gender}")
 
     def uses_engine(self, engine: str) -> bool:
-        """True when a cast entry names this engine or carries a voice for it."""
+        """True when a cast entry names this engine or carries a voice for it,
+        in any chapter."""
         attr = VOICE_ATTR[engine]
-        return any(m.engine == engine or getattr(m, attr) for m in self.cast.values())
+        return any(
+            m.engine == engine or getattr(m, attr)
+            or any(o.get("engine") == engine or o.get(attr) for o in m.chapters.values())
+            for m in self.cast.values())
+
+    def names_engine(self, engine: str) -> bool:
+        """True when a cast entry is pinned to this engine, in any chapter."""
+        return any(
+            m.engine == engine or any(o.get("engine") == engine for o in m.chapters.values())
+            for m in self.cast.values())
 
     def resolve_speed(self, segment: dict[str, Any]) -> float:
         if segment.get("type") == "hud":
@@ -375,7 +390,7 @@ class CastConfig:
 # What a cast entry may change for a range of chapters.
 CHAPTER_FIELDS = ("kokoro_voice", "elevenlabs_voice", "elevenlabs_settings", "chatterbox_voice",
                   "engine", "speed", "effect", "pronunciations")
-_CHAPTER_RANGE = re.compile(r"^\s*(\d*)\s*(-?)\s*(\d*)\s*$")
+_CHAPTER_RANGE = re.compile(r"^\s*(\d*)\s*(?:(-)\s*(\d*))?\s*$")
 
 
 def chapter_in(spec: Any, n: int) -> bool:
@@ -387,6 +402,8 @@ def chapter_in(spec: Any, n: int) -> bool:
             raise ValueError(f"not a chapter range: {spec!r}")
         lo = int(m.group(1)) if m.group(1) else 1
         hi = int(m.group(3)) if m.group(3) else (10**9 if m.group(2) else lo)
+        if hi < lo:
+            raise ValueError(f"not a chapter range: {spec!r}")
         if lo <= n <= hi:
             return True
     return False
@@ -529,7 +546,7 @@ def load_cast(path: str | Path) -> CastConfig:
                     f"{p}: cast.{name}.chapters.{spec} may set {', '.join(CHAPTER_FIELDS)}; "
                     f"not {', '.join(unknown)}")
             try:
-                chapter_in(spec, 1)
+                chapter_in(spec, 0)
             except ValueError as e:
                 raise ValueError(f"{p}: cast.{name}.chapters: {e}") from e
             override = dict(override)

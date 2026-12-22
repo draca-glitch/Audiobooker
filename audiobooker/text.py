@@ -95,7 +95,8 @@ _ROMAN = {"I": 1, "V": 5, "X": 10}
 _NOT_A_NAME = frozenset(
     "Chapter Part Book Volume Act Scene Section Appendix Canto Psalm Article Title "
     "War Phase Type Class Mark Level Stage Grade Group Model Series Apollo Saturn "
-    "Vitamin Factor Schedule Episode Season Figure Table Plate The A An".split())
+    "Vitamin Factor Schedule Episode Season Figure Table Plate Plan Agent Team Room "
+    "Route Unit Zone Sector Gate Floor Platform Highway Fantasy Nexus The A An".split())
 _REGNAL = re.compile(r"\b([A-Z][a-z]+)\s+(X{0,3}(?:IX|IV|V?I{0,3}))\b(?!\.[A-Za-z])")
 
 
@@ -107,20 +108,27 @@ def _roman_value(numeral: str) -> int:
     return total
 
 
-def expand_regnal(text: str) -> str:
+def expand_regnal(text: str, keep: Any = ()) -> str:
     """ "Ran Borune V." -> "Ran Borune the Fifth.": a TTS engine reads the
     numeral as a letter, and Whisper writes a spoken "the Fifth" back as "V",
-    so both the text to speak and both sides of the check go through this."""
+    so both the text to speak and both sides of the check go through this.
+
+    `keep` holds the user's respelling keys: a numeral, or a name with its
+    numeral, that has a respelling of its own is left for that respelling."""
+    kept = {str(k).lower() for k in keep}
+
     def repl(m: re.Match[str]) -> str:
         name, numeral = m.group(1), m.group(2)
         if numeral in ("", "I", "X") or name in _NOT_A_NAME:
+            return m.group(0)
+        if numeral.lower() in kept or f"{name} {numeral}".lower() in kept:
             return m.group(0)
         words = ordinal_words(_roman_value(numeral)).replace(" ", "-")
         return f"{name} the {words[0].upper()}{words[1:]}"
     return _REGNAL.sub(repl, text)
 
 
-def fix_pronunciation(text: str, pronunciations: dict[str, str]) -> str:
+def fix_pronunciation(text: str, pronunciations: dict[str, str], regnal: bool = True) -> str:
     """Apply pronunciation overrides + general TTS-friendly punctuation fixes.
 
     Kokoro and most TTS engines benefit from:
@@ -130,7 +138,8 @@ def fix_pronunciation(text: str, pronunciations: dict[str, str]) -> str:
       - spelled-out unit abbreviations
     """
     # Regnal numbers first, while "V." still ends in its own full stop.
-    text = expand_regnal(text)
+    if regnal:
+        text = expand_regnal(text, pronunciations)
     # Em-dash and en-dash → comma pause
     text = text.replace("—", ", ").replace("–", ", ")
     # Lengthen periods slightly for clearer phrasing. Skip common title

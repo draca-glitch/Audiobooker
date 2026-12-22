@@ -481,7 +481,8 @@ def test_a_take_chosen_by_hand_renders_only_its_own_segment(cfg, tmp_path):
     new = engine.takes[before:]
     assert [(t["text"], t["seed"]) for t in new] == [("Five hundred.", 99)]
     report = json.loads((seg_dir / "verify-report.json").read_text(encoding="utf-8"))
-    assert [e for e in report if e.get("chosen")][0]["seed"] == 99
+    chosen = [e for e in report if e.get("chosen")][0]
+    assert chosen["seed"] == 99 and chosen["heard"] == "Five hundred." and chosen["checks"]
 
 
 def test_cache_key_does_not_depend_on_where_a_segment_stands(cfg):
@@ -557,3 +558,37 @@ def test_a_respelling_can_belong_to_one_voice(tmp_path):
                     EffectRegistry(cfg.effects), chatterbox=engine,
                     verifier=Verifier(FakeWhisper(engine), [42]))
     assert [t["text"] for t in engine.takes] == ["Rundorrig is here.", "Rundorig nodded slowly at that."]
+
+
+def test_audit_fixes_for_the_checks():
+    from audiobooker.config import chapter_in
+    from audiobooker.text import expand_regnal, fix_pronunciation
+    # Accents, "OK", "5th": the same letters on both sides.
+    assert normalise("café") == normalise("cafe") and normalise("OK.") == normalise("Okay")
+    assert normalise("Henry the 5th") == normalise("Henry V")
+    # A short piece with a number is judged on its score, not letter for letter.
+    v = Verifier(_ScriptedWhisper("In nineteen fifty-four."), [42, 7])
+    engine = FakeChatterbox()
+    v.best_take("In 1954.", lambda t, s: engine.synth_piece(t, "n.wav", 1.0, s))
+    assert v.log[0]["takes"] == 1 or v.log[0]["passed"] is False  # no strict failure path
+    assert Verifier(None, [42])._passes("In 1954.", "In 1954", 0.85)[0]
+    # A respelling of the user's own keeps its span; the switch turns the rule off.
+    assert expand_regnal("Louis XIV ruled.", {"Louis XIV": "Loo-ee"}) == "Louis XIV ruled."
+    assert "Loo-ee" in fix_pronunciation("Louis XIV ruled.", {"Louis XIV": "Loo-ee"})
+    assert "XIV" in fix_pronunciation("Louis XIV ruled.", {}, regnal=False)
+    assert expand_regnal("Room XII and Plan V") == "Room XII and Plan V"
+    for bad in ("3 5", "5-3", "", "x"):
+        with pytest.raises(ValueError):
+            chapter_in(bad, 4)
+
+
+def test_an_engine_named_only_in_a_chapter_range_is_set_up(tmp_path):
+    p = tmp_path / "cast.yaml"
+    p.write_text(CHAPTER_CAST.replace('"2": {kokoro_voice: am_liam}',
+                                      '"2-": {engine: kokoro, pronunciations: {Sendar: Sendarr}}')
+                 .replace("    kokoro_voice: am_eric", "    kokoro_voice: am_eric\n"
+                          "    pronunciations: {Algar: Algarr}"), encoding="utf-8")
+    cfg = load_cast(p)
+    assert cfg.names_engine("kokoro") and cfg.uses_engine("kokoro")
+    assert cfg.for_chapter(2).cast["Durnik"].pronunciations == {"Algar": "Algarr", "Sendar": "Sendarr"}
+    assert cfg.cast["Durnik"].pronunciations == {"Algar": "Algarr"}

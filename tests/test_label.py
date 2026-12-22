@@ -122,8 +122,8 @@ def test_labels_are_checked_against_the_speaker_the_text_names():
     text = ("Chapter One\n\n\"Hello,\" Silk said, \"and goodbye.\"\n\n\"Where?\" asked Barak.\n\n"
             "Garion said, \"Here.\"\n\n\"No,\" he said.\n\n\"Yes,\" Aunt Pol told him.")
     paras = label.split_chapter(text)
-    names = {"silk": "Silk", "barak": "Barak", "garion": "Garion",
-             "aunt pol": "Polgara", "polgara": "Polgara"}
+    names = {"Silk": "Silk", "Barak": "Barak", "Garion": "Garion",
+             "Aunt Pol": "Polgara", "Polgara": "Polgara", "Rose": "Rose"}
     right = {"quotes": {"1": "Silk", "2": "Silk", "3": "Barak", "4": "Garion",
                         "5": "Garion", "6": "Aunt Pol"}}
     assert label.named_speaker_conflicts(paras, right, names) == []
@@ -133,3 +133,9 @@ def test_labels_are_checked_against_the_speaker_the_text_names():
     found = label.named_speaker_conflicts(paras, slipped, names)
     assert [(d["quote"], d["labelled"], d["named"]) for d in found] == [
         (3, "Silk", "Barak"), (4, "Barak", "Garion"), (6, "Garion", "Polgara")]
+    # The one spoken to, a possessive and a verb that is also a name say nothing.
+    text = ("Chapter One\n\nHe asked Barak, \"Where?\"\n\nSilk told Barak, \"Go.\"\n\n"
+            "\"Stop,\" called Barak's friend.\n\n\"I will,\" rose said.")
+    paras = label.split_chapter(text)
+    other = {"quotes": {"1": "Garion", "2": "Silk", "3": "Garion", "4": "Garion"}}
+    assert label.named_speaker_conflicts(paras, other, names) == []

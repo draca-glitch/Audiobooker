@@ -32,7 +32,7 @@ from urllib.parse import urlparse
 from audiobooker.config import CastConfig, find_program, load_cast
 from audiobooker.effects import EffectRegistry, level_speech, resample
 from audiobooker.parser import parse_chapter
-from audiobooker.verify import Verifier, Whisper, last_sentence, split_tag
+from audiobooker.verify import Verifier, Whisper, last_sentence, split_tag  # noqa: I001
 from audiobooker.text import expand_regnal, fix_pronunciation, pick_gap, split_for_tts
 from audiobooker.tts import (
     ChatterboxEngine,
@@ -117,7 +117,8 @@ def concatenate_wavs(wav_paths: list[str], output_path: str, ffmpeg: str = "ffmp
         for p in wav_paths:
             # Use absolute paths because ffmpeg concat resolves relative paths
             # relative to the file list location, not the working directory.
-            f.write(f"file '{os.path.abspath(p)}'\n")
+            escaped = os.path.abspath(p).replace("'", "'\\''")
+            f.write(f"file '{escaped}'\n")
 
     try:
         result = subprocess.run(
@@ -281,12 +282,16 @@ def _plan_segment(seg: dict[str, Any], cfg: CastConfig, engine: str,
             text = (seg.get("text") or "").lstrip()
             # A take chosen by hand for a piece of this segment: in the key, so
             # this segment renders again and no other does.
-            whole = " ".join(text.split())
-            chosen = {" ".join(str(k).split()): int(v)
-                      for k, v in (cfg.verify.get("takes") or {}).items()}
-            chosen = {k: v for k, v in chosen.items() if k and k in whole}
-            if chosen:
-                plan["takes"] = chosen
+            takes = cfg.verify.get("takes") or {}
+            if takes:
+                limit = plan["max_chars"]
+                pieces = set(split_for_tts(text, limit))
+                tag, after = split_tag(text)
+                pieces |= {tag, *split_for_tts(after, limit)}
+                chosen = {" ".join(str(k).split()): int(v) for k, v in takes.items()}
+                chosen = {k: v for k, v in chosen.items() if k in pieces}
+                if chosen:
+                    plan["takes"] = chosen
             if (
                 cfg.verify.get("tags_in_context")
                 and seg.get("type") == "narration"
@@ -305,6 +310,8 @@ def _plan_segment(seg: dict[str, Any], cfg: CastConfig, engine: str,
         plan["delivery"] = delivery
     else:
         raise ValueError(f"unknown engine {active!r}")
+    if not cfg.features.get("regnal_numerals", True):
+        plan["regnal"] = False
     entry = cfg.entry_for(seg)
     if entry is not None and entry.pronunciations:
         # Respellings of this voice alone, over the engine's.
@@ -337,7 +344,7 @@ def _segment_cache_key(
         "pron": pronunciations,
         "gap": round(float(gap), 4),
     }
-    if expand_regnal(seg["text"]) != seg["text"]:
+    if plan.get("regnal", True) and expand_regnal(seg["text"], pronunciations) != seg["text"]:
         # Audio rendered before regnal numbers were spelled out is stale.
         payload["regnal"] = 1
     blob = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()
@@ -367,7 +374,7 @@ def _render_one(
     pronunciations = cfg.pronunciations
     if plan.get("pron"):
         pronunciations = {**cfg.pronunciations, **plan["pron"]}
-    tts_text = fix_pronunciation(text, pronunciations)
+    tts_text = fix_pronunciation(text, pronunciations, plan.get("regnal", True))
     if plan["engine"] == "kokoro":
         assert kokoro is not None
         # ONNX Runtime sessions are not guaranteed re-entrant across Python
@@ -404,7 +411,8 @@ def _chatterbox_checked(text: str, plan: dict[str, Any], pronunciations: dict[st
     voice, speed = plan["voice"], plan.get("speed", 1.0)
 
     def synth(piece: str, seed: int) -> tuple[np.ndarray, int]:
-        return chatterbox.synth_piece(fix_pronunciation(piece, pronunciations), voice, speed, seed)
+        return chatterbox.synth_piece(
+            fix_pronunciation(piece, pronunciations, plan.get("regnal", True)), voice, speed, seed)
 
     parts: list[np.ndarray] = []
     sr = 24000
@@ -487,6 +495,9 @@ def _write_verify_report(seg_dir: Path, verifier: Verifier) -> None:
                 print(f"      wrong in every take: {', '.join(e['suspect'])}. Another seed will "
                       "not fix that; try a respelling (pronunciations, for the book, the "
                       "engine or this voice).")
+    still = sum(1 for e in merged if e.get("kind") == "piece" and not e.get("passed"))
+    if still > s["unresolved"]:
+        print(f"    with earlier runs, {still} pieces of this chapter still differ; see the report")
     verifier.log.clear()
 
 
@@ -603,7 +614,7 @@ def render_segments(
                 f"stab={plan['settings']['stability']:.2f}{delivery_label}"
             )
         print(
-            f"  [{i + 1}/{n}] {seg['type']}{char} → {label} "
+            f"  [{i + 1}/{n}] {seg['type']}{char} -> {label} "
             f"({len(seg['text'])} chars) gap={gap_duration:.2f}s"
         )
 
@@ -654,6 +665,9 @@ def render_segments(
                 failed.append(i)
                 print(f"  ERROR: segment {i} failed: {e}", file=sys.stderr)
 
+    if verifier is not None and verifier.log:
+        _write_verify_report(seg_dir, verifier)
+
     if failed:
         # A missing segment is a missing sentence in the finished audiobook.
         # Concatenating around it would produce a structurally valid file
@@ -664,9 +678,6 @@ def render_segments(
             f"{sorted(failed)[:20]}{'...' if len(failed) > 20 else ''}. "
             f"Rerun to retry (cached segments are reused)."
         )
-
-    if verifier is not None and verifier.log:
-        _write_verify_report(seg_dir, verifier)
 
     if engine == "hybrid":
         print(
@@ -688,7 +699,7 @@ def make_engines(cfg: CastConfig, engine: str, threads: int | None = None):
     kokoro: KokoroEngine | None = None
     el_engine: ElevenLabsEngine | None = None
     if engine in ("kokoro", "hybrid") or (
-        engine == "chatterbox" and any(m.engine == "kokoro" for m in cfg.cast.values())
+        engine == "chatterbox" and cfg.names_engine("kokoro")
     ):
         kokoro = KokoroEngine(
             cfg.kokoro["model"], cfg.kokoro["voices"],

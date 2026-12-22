@@ -475,7 +475,7 @@ def named_speaker_conflicts(paras: list[Para], labels: dict[str, Any],
     right beside them: `"..." Silk said` or `"..." asked Barak` after the
     quote, `Silk said, "..."` before it.
 
-    `names` maps a lower-cased name or alias to its cast entry. No reading is
+    `names` maps a name or alias, as written, to its cast entry. No reading is
     needed, so this catches a label list that slipped by one, and any plain
     miss, at no cost. A pronoun tag ("he said") says nothing and is skipped.
     """
@@ -483,9 +483,12 @@ def named_speaker_conflicts(paras: list[Para], labels: dict[str, Any],
         return []
     alt = "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True))
     verb = _SPEECH_VERB.pattern.strip("\\b")
-    after = re.compile(rf"^(?:(?P<a>{alt})\s+{verb}|{verb}\s+(?P<b>{alt}))\b", re.IGNORECASE)
-    before = re.compile(rf"(?:^|[\s,;])(?:(?P<a>{alt})\s+{verb}|{verb}\s+(?P<b>{alt}))[,:]?$",
-                        re.IGNORECASE)
+    # Names as written (an alias "Rose" is not the verb "rose"), and not a
+    # possessive ("called Barak's friend"). Before a quote only "Silk said,":
+    # in "He asked Barak," the name is the one spoken to.
+    own = r"(?![\w'\u2019])"
+    after = re.compile(rf"^(?:(?P<a>{alt}){own}\s+{verb}\b|{verb}\s+(?P<b>{alt}){own})")
+    before = re.compile(rf"(?:^|[\s,;])(?P<a>{alt})\s+{verb}[,:]?$")
     quotes = {str(k).lstrip("qQ"): v for k, v in (labels.get("quotes") or {}).items()}
     repaired = {str(k).lstrip("pP") for k in (labels.get("repairs") or {})}
     out = []
@@ -501,12 +504,13 @@ def named_speaker_conflicts(paras: list[Para], labels: dict[str, Any],
                 named = m and (m.group("a") or m.group("b"))
             if not named and i > 0 and para.spans[i - 1].kind == "narration":
                 m = before.search(para.spans[i - 1].text)
-                named = m and (m.group("a") or m.group("b"))
+                named = m and m.group("a")
             if not named:
                 continue
-            named = names[named.lower()]
+            named = names[named]
             labelled = _speaker(quotes[str(span.qid)])[0]
-            if names.get(labelled.lower(), labelled).lower() != named.lower():
+            lower = {k.lower(): v for k, v in names.items()}
+            if lower.get(labelled.lower(), labelled).lower() != named.lower():
                 out.append({"quote": span.qid, "paragraph": para.pid, "labelled": labelled,
                             "named": named, "text": span.text[:90]})
     return out
