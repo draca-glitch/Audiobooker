@@ -50,6 +50,10 @@ After the ingest, `style-report.md` says how the book marks speech: the share of
 4. **Check.** `audiobooker-check DIR` refuses a labels file with a quote left out, a repair or an unquoted line that does not match the paragraph's own words, or a result that is not letter for letter the chapter. It writes `segments/NNN.json` and `qa-report.md` and calls no model.
 5. **Render.** The same `audiobooker-book --parser external` command without `--stop-after`. A chapter without valid labels fails loudly and the book is not assembled.
 
+## The speaker the text names
+
+Where the narration names the speaker right beside a quote (`"..." Silk said`, `"..." asked Barak`, `Silk said, "..."`), the label has to be that speaker. `audiobooker-check` compares every such place with the labels, using the cast's names and aliases, and lists the ones that differ in `qa-report.md`. It needs no reading, and a label list that slipped by one quote shows up at once. A pronoun tag ("he said") says nothing and is skipped.
+
 ## A second reading
 
 Put an independent second answer at `labels/NNN.labels.b.json`. The first reading is used; every quote the two attribute differently is listed in `qa-report.md`. Those are the lines worth checking by hand before a long render.

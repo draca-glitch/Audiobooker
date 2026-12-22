@@ -10,7 +10,9 @@ A minimal cast.yaml only needs a `cast` table with at least one entry named
 
 from __future__ import annotations
 
+import dataclasses
 import os
+import re
 import shutil
 import sys
 from dataclasses import dataclass, field
@@ -122,6 +124,15 @@ DEFAULT_VERIFY = {
     # end of that dialogue, and cut the tag out.
     "tags_in_context": False,
     "tag_threshold": 0.9,
+    # A piece of this many words or fewer must match letter for letter
+    # (after heard_as); 0 switches that off.
+    "strict_words": 3,
+    # A second, larger whisper.cpp model that re-judges a take the first one
+    # failed; AUDIOBOOKER_WHISPER_RECHECK_MODEL fills it in.
+    "recheck_model": None,
+    # Takes chosen by hand: the piece's text as verify-report.json shows it
+    # -> the seed to use. Only the segment holding that piece renders again.
+    "takes": {},
     # What Whisper writes for a name -> the name in the book, for example
     # {"Tesa": "Tessa", "Tezza": "Tessa"}. Applied to the transcript only.
     "heard_as": {},
@@ -159,6 +170,10 @@ class CharacterVoice:
     gender: str | None = None  # for fallback resolution
     aliases: list[str] = field(default_factory=list)  # other names of the same character
     notes: str | None = None  # free text for humans, never used for rendering
+    # Respellings for this voice only, laid over the book's and the engine's.
+    pronunciations: dict[str, str] = field(default_factory=dict)
+    # Other values for some chapters: "1-3" -> {field: value}, see for_chapter.
+    chapters: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 @dataclass
@@ -203,6 +218,22 @@ class CastConfig:
         if name in self.cast:
             return name
         return self.alias_map().get(name.strip().lower(), name)
+
+    def for_chapter(self, n: int) -> "CastConfig":
+        """This cast as it stands in chapter n: entries with a `chapters`
+        table get the values of every range that holds n (a later range wins).
+        Returns self when nothing changes."""
+        changed: dict[str, CharacterVoice] = {}
+        for name, member in self.cast.items():
+            values: dict[str, Any] = {}
+            for spec, override in member.chapters.items():
+                if chapter_in(spec, n):
+                    values.update(override)
+            if values:
+                changed[name] = dataclasses.replace(member, **values)
+        if not changed:
+            return self
+        return dataclasses.replace(self, cast={**self.cast, **changed})
 
     # ---- Voice resolution ------------------------------------------------
 
@@ -341,6 +372,26 @@ class CastConfig:
 # --- Loader -------------------------------------------------------------
 
 
+# What a cast entry may change for a range of chapters.
+CHAPTER_FIELDS = ("kokoro_voice", "elevenlabs_voice", "elevenlabs_settings", "chatterbox_voice",
+                  "engine", "speed", "effect", "pronunciations")
+_CHAPTER_RANGE = re.compile(r"^\s*(\d*)\s*(-?)\s*(\d*)\s*$")
+
+
+def chapter_in(spec: Any, n: int) -> bool:
+    """True when chapter n is in spec: "3", "1-3", "4-" (from 4), "-3" (up to
+    3), or several of those with commas. Raises ValueError on anything else."""
+    for part in str(spec).split(","):
+        m = _CHAPTER_RANGE.match(part)
+        if not m or not (m.group(1) or m.group(3)):
+            raise ValueError(f"not a chapter range: {spec!r}")
+        lo = int(m.group(1)) if m.group(1) else 1
+        hi = int(m.group(3)) if m.group(3) else (10**9 if m.group(2) else lo)
+        if lo <= n <= hi:
+            return True
+    return False
+
+
 def _merge(default: dict, override: dict | None) -> dict:
     if not override:
         return dict(default)
@@ -402,6 +453,8 @@ def load_cast(path: str | Path) -> CastConfig:
     verify_env = {}
     if os.environ.get("AUDIOBOOKER_WHISPER_MODEL"):
         verify_env["whisper_model"] = os.environ["AUDIOBOOKER_WHISPER_MODEL"]
+    if os.environ.get("AUDIOBOOKER_WHISPER_RECHECK_MODEL"):
+        verify_env["recheck_model"] = os.environ["AUDIOBOOKER_WHISPER_RECHECK_MODEL"]
     cfg.verify = _merge(_merge(DEFAULT_VERIFY, data.get("verify")), verify_env)
     cfg.output = _merge(DEFAULT_OUTPUT, data.get("output"))
     # Which programs run is decided on this machine (environment, --ffmpeg,
@@ -417,7 +470,8 @@ def load_cast(path: str | Path) -> CastConfig:
         )
     cfg.output["ffmpeg"] = find_program(os.environ.get("AUDIOBOOKER_FFMPEG") or "ffmpeg")
     cfg.output["ffprobe"] = find_program(os.environ.get("AUDIOBOOKER_FFPROBE") or "ffprobe")
-    _local_path((data.get("verify") or {}).get("whisper_model"), "verify.whisper_model", p)
+    for key in ("whisper_model", "recheck_model"):
+        _local_path((data.get("verify") or {}).get(key), f"verify.{key}", p)
     for key in ("model", "voices"):
         _local_path((data.get("kokoro") or {}).get(key), f"kokoro.{key}", p)
     # Where Kokoro lives is a fact about this machine: the environment wins
@@ -461,9 +515,34 @@ def load_cast(path: str | Path) -> CastConfig:
             f"{p}: cast.yaml must define a `cast` table with at least a 'narrator' entry"
         )
 
+    clips = cfg.chatterbox.get("kokoro_clips")
     for name, voice_data in cast_data.items():
         if not isinstance(voice_data, dict):
             raise ValueError(f"{p}: cast.{name} must be a mapping")
+        by_chapter: dict[str, dict[str, Any]] = {}
+        for spec, override in (voice_data.get("chapters") or {}).items():
+            if not isinstance(override, dict):
+                raise ValueError(f"{p}: cast.{name}.chapters.{spec} must be a mapping")
+            unknown = [k for k in override if k not in CHAPTER_FIELDS]
+            if unknown:
+                raise ValueError(
+                    f"{p}: cast.{name}.chapters.{spec} may set {', '.join(CHAPTER_FIELDS)}; "
+                    f"not {', '.join(unknown)}")
+            try:
+                chapter_in(spec, 1)
+            except ValueError as e:
+                raise ValueError(f"{p}: cast.{name}.chapters: {e}") from e
+            override = dict(override)
+            if "engine" in override and override["engine"] not in VOICE_ATTR:
+                raise ValueError(f"{p}: cast.{name}.chapters.{spec}.engine must be one of "
+                                 f"{', '.join(VOICE_ATTR)}, got {override['engine']!r}")
+            if "speed" in override:
+                override["speed"] = float(override["speed"])
+            if (clips and override.get("kokoro_voice") and "chatterbox_voice" not in override
+                    and not voice_data.get("chatterbox_voice")):
+                # As for the entry itself: the clip of that Kokoro voice.
+                override["chatterbox_voice"] = str(clips).format(voice=override["kokoro_voice"])
+            by_chapter[str(spec)] = override
         cfg.cast[name] = CharacterVoice(
             name=name,
             kokoro_voice=voice_data.get("kokoro_voice"),
@@ -476,11 +555,12 @@ def load_cast(path: str | Path) -> CastConfig:
             gender=voice_data.get("gender"),
             aliases=[str(a) for a in (voice_data.get("aliases") or [])],
             notes=voice_data.get("notes"),
+            pronunciations=dict(voice_data.get("pronunciations") or {}),
+            chapters=by_chapter,
         )
 
     if "narrator" not in cfg.cast:
         raise ValueError(f"{p}: cast.yaml must define a 'narrator' entry")
-    clips = cfg.chatterbox.get("kokoro_clips")
     if clips:
         for member in cfg.cast.values():
             if member.kokoro_voice and not member.chatterbox_voice:

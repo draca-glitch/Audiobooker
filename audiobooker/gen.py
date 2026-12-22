@@ -33,7 +33,7 @@ from audiobooker.config import CastConfig, find_program, load_cast
 from audiobooker.effects import EffectRegistry, level_speech, resample
 from audiobooker.parser import parse_chapter
 from audiobooker.verify import Verifier, Whisper, last_sentence, split_tag
-from audiobooker.text import fix_pronunciation, pick_gap, split_for_tts
+from audiobooker.text import expand_regnal, fix_pronunciation, pick_gap, split_for_tts
 from audiobooker.tts import (
     ChatterboxEngine,
     ElevenLabsEngine,
@@ -276,8 +276,17 @@ def _plan_segment(seg: dict[str, Any], cfg: CastConfig, engine: str,
                 plan["speed"] = speed
         if cfg.verify.get("enabled"):
             # Part of the cache key: switching the check on renders again.
-            plan["verify"] = [float(cfg.verify["threshold"]), _verify_seeds(cfg)]
+            plan["verify"] = [float(cfg.verify["threshold"]), _verify_seeds(cfg),
+                              int(cfg.verify.get("strict_words") or 0)]
             text = (seg.get("text") or "").lstrip()
+            # A take chosen by hand for a piece of this segment: in the key, so
+            # this segment renders again and no other does.
+            whole = " ".join(text.split())
+            chosen = {" ".join(str(k).split()): int(v)
+                      for k, v in (cfg.verify.get("takes") or {}).items()}
+            chosen = {k: v for k, v in chosen.items() if k and k in whole}
+            if chosen:
+                plan["takes"] = chosen
             if (
                 cfg.verify.get("tags_in_context")
                 and seg.get("type") == "narration"
@@ -296,6 +305,10 @@ def _plan_segment(seg: dict[str, Any], cfg: CastConfig, engine: str,
         plan["delivery"] = delivery
     else:
         raise ValueError(f"unknown engine {active!r}")
+    entry = cfg.entry_for(seg)
+    if entry is not None and entry.pronunciations:
+        # Respellings of this voice alone, over the engine's.
+        plan["pron"] = {**plan.get("pron", {}), **entry.pronunciations}
     plan["effect"] = cfg.resolve_effect_name(seg)
     if cfg.output.get("level_dbfs") is not None:
         plan["level_dbfs"] = float(cfg.output["level_dbfs"])
@@ -324,6 +337,9 @@ def _segment_cache_key(
         "pron": pronunciations,
         "gap": round(float(gap), 4),
     }
+    if expand_regnal(seg["text"]) != seg["text"]:
+        # Audio rendered before regnal numbers were spelled out is stale.
+        payload["regnal"] = 1
     blob = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()
     return hashlib.md5(blob).hexdigest()[:16]
 
@@ -349,7 +365,7 @@ def _render_one(
     at the first input's rate, pitch-shifting the later engine's output.
     """
     pronunciations = cfg.pronunciations
-    if plan["engine"] == "chatterbox" and plan.get("pron"):
+    if plan.get("pron"):
         pronunciations = {**cfg.pronunciations, **plan["pron"]}
     tts_text = fix_pronunciation(text, pronunciations)
     if plan["engine"] == "kokoro":
@@ -408,24 +424,44 @@ def _chatterbox_checked(text: str, plan: dict[str, Any], pronunciations: dict[st
     return np.concatenate(parts), sr
 
 
-def make_verifier(cfg: CastConfig, engine: str) -> Verifier | None:
-    """The Whisper check, when the cast file switches it on and Chatterbox is in use."""
-    if not cfg.verify.get("enabled") or make_chatterbox(cfg, engine) is None:
-        return None
-    model = cfg.verify.get("whisper_model")
+def _verify_model(cfg: CastConfig, key: str, env: str) -> str:
+    model = cfg.verify.get(key)
     if not model or not Path(model).is_file():
         raise RuntimeError(
-            "verify is enabled but verify.whisper_model does not point at a whisper.cpp "
-            f"model file (got {model!r}); set it or AUDIOBOOKER_WHISPER_MODEL"
+            f"verify.{key} does not point at a whisper.cpp model file (got {model!r}); "
+            f"set it or {env}"
         )
+    return model
+
+
+def make_verifier(cfg: CastConfig, engine: str) -> Verifier | None:
+    """The Whisper check, when the cast file switches it on and Chatterbox is in use."""
+    if make_chatterbox(cfg, engine) is None:
+        return None
+    if not cfg.verify.get("enabled"):
+        # Chatterbox samples: without the check a wrong take goes into the book unseen.
+        print("WARNING: rendering with Chatterbox and verify.enabled is off: takes that say "
+              "something other than the text will not be caught. See docs/engines.md.",
+              file=sys.stderr)
+        return None
+    if not cfg.verify.get("tags_in_context"):
+        print("NOTE: verify.tags_in_context is off: a tag after dialogue (\"he said.\") is "
+              "read on its own, which Chatterbox gets wrong more often.", file=sys.stderr)
+    model = _verify_model(cfg, "whisper_model", "AUDIOBOOKER_WHISPER_MODEL")
     # The program to run comes from this machine's environment, never from the
     # cast file: a cast file may come from someone else.
     binary = find_program(os.environ.get("AUDIOBOOKER_WHISPER_BIN") or "whisper-cli")
     whisper = Whisper(binary, model, threads=int(cfg.verify["threads"]))
-    v = Verifier(whisper, _verify_seeds(cfg), threshold=float(cfg.verify["threshold"]),
-                 tag_threshold=float(cfg.verify["tag_threshold"]),
-                 heard_as=cfg.verify.get("heard_as") or {})
-    return v
+    recheck = None
+    if cfg.verify.get("recheck_model"):
+        second = _verify_model(cfg, "recheck_model", "AUDIOBOOKER_WHISPER_RECHECK_MODEL")
+        if os.path.abspath(second) != os.path.abspath(model):
+            recheck = Whisper(binary, second, threads=int(cfg.verify["threads"]))
+    return Verifier(whisper, _verify_seeds(cfg), threshold=float(cfg.verify["threshold"]),
+                    tag_threshold=float(cfg.verify["tag_threshold"]),
+                    heard_as=cfg.verify.get("heard_as") or {},
+                    strict_words=int(cfg.verify.get("strict_words") or 0),
+                    recheck=recheck, takes=cfg.verify.get("takes") or {})
 
 
 def _write_verify_report(seg_dir: Path, verifier: Verifier) -> None:
@@ -442,11 +478,15 @@ def _write_verify_report(seg_dir: Path, verifier: Verifier) -> None:
     path.write_text(json.dumps(merged, indent=1, ensure_ascii=False), encoding="utf-8")
     s = verifier.summary()
     print(f"  Verify: {s['pieces']} pieces checked, {s['retried']} fixed by another seed, "
-          f"{s['unresolved']} still differ; tags read in context: {s['tags_in_context']}, "
-          f"rendered alone: {s['tags_plain']}. Report: {path}")
+          f"{s['unresolved']} still differ, {s['chosen']} chosen by hand; tags read in context: "
+          f"{s['tags_in_context']}, rendered alone: {s['tags_plain']}. Report: {path}")
     for e in verifier.log:
         if e["kind"] == "piece" and not e["passed"]:
             print(f"    differs ({e['score']}): {e['text'][:70]!r} heard {e['heard'][:70]!r}")
+            if e.get("suspect"):
+                print(f"      wrong in every take: {', '.join(e['suspect'])}. Another seed will "
+                      "not fix that; try a respelling (pronunciations, for the book, the "
+                      "engine or this voice).")
     verifier.log.clear()
 
 
@@ -823,6 +863,10 @@ def main():
              "in use (HTTP-bound, parallelizes well) and 1 for Kokoro-only "
              "(CPU-bound, already multi-threaded internally).",
     )
+    parser.add_argument(
+        "--chapter", type=int,
+        help="This chapter's number in the book, for cast entries with a `chapters` table",
+    )
     add_output_args(parser)
     args = parser.parse_args()
 
@@ -833,6 +877,8 @@ def main():
 
     cfg = load_cast(args.cast)
     apply_output_args(cfg, args)
+    if args.chapter is not None:
+        cfg = cfg.for_chapter(args.chapter)
     chapter_text = chapter_path.read_text(encoding="utf-8")
     content_hash = hash_content(chapter_text)
 

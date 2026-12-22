@@ -115,3 +115,21 @@ def test_profile_says_when_the_method_does_not_fit():
     p = label.style_profile(single)
     assert not p["fits_labels"] and "single" in p["reasons"][0]
     assert "NO" in label.profile_markdown(p)
+
+
+def test_labels_are_checked_against_the_speaker_the_text_names():
+    from audiobooker import label
+    text = ("Chapter One\n\n\"Hello,\" Silk said, \"and goodbye.\"\n\n\"Where?\" asked Barak.\n\n"
+            "Garion said, \"Here.\"\n\n\"No,\" he said.\n\n\"Yes,\" Aunt Pol told him.")
+    paras = label.split_chapter(text)
+    names = {"silk": "Silk", "barak": "Barak", "garion": "Garion",
+             "aunt pol": "Polgara", "polgara": "Polgara"}
+    right = {"quotes": {"1": "Silk", "2": "Silk", "3": "Barak", "4": "Garion",
+                        "5": "Garion", "6": "Aunt Pol"}}
+    assert label.named_speaker_conflicts(paras, right, names) == []
+    # A label list that slipped by one from the third quote on.
+    slipped = {"quotes": {"1": "Silk", "2": "Silk", "3": "Silk", "4": "Barak",
+                          "5": "Garion", "6": "Garion"}}
+    found = label.named_speaker_conflicts(paras, slipped, names)
+    assert [(d["quote"], d["labelled"], d["named"]) for d in found] == [
+        (3, "Silk", "Barak"), (4, "Barak", "Garion"), (6, "Garion", "Polgara")]

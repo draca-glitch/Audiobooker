@@ -89,6 +89,26 @@ verify:
 
 Whisper runs on the machine that runs audiobooker, not on the worker's. The program is `whisper-cli` from the PATH, or `AUDIOBOOKER_WHISPER_BIN`; the cast file cannot name it. Each chapter's render folder gets a `verify-report.json` (text, what was heard, score, seed, takes), and the run prints the pieces that still differ. Listen to those.
 
+A piece of three words or fewer ("Silk said.") must match letter for letter, because one wrong word in so short a piece still scores near the threshold (`strict_words: 3`, `0` switches it off). Whisper's spelling of an invented name then fails every take of such a piece, so put those in `heard_as` after the first chapter: the report shows what it wrote.
+
+When every take gets the same word wrong, the run says "wrong in every take" and names the word. Another seed does not help there; the engine reads that spelling that way. Give it a respelling in `pronunciations`: for the book, for the engine (`chatterbox.pronunciations`), or for one voice (`pronunciations` on the cast entry), since two voices can read the same name differently.
+
+To take another seed for one piece by hand, copy its `text` from `verify-report.json`:
+
+```yaml
+verify:
+  takes:
+    "Silk assured her.": 99
+```
+
+That piece is rendered with seed 99 and not checked. Only the segment that holds it renders again; the chapter is joined from the cache.
+
+With a small Whisper model most alarms are false ("sighed" heard as "side"). `recheck_model` (or `AUDIOBOOKER_WHISPER_RECHECK_MODEL`) names a larger model that judges a take the first one failed, before another seed is spent. On a machine that runs the large model fast, use it as `whisper_model` and leave this out.
+
+A render with Chatterbox and `verify.enabled` off prints a warning.
+
+Regnal numbers ("Ran Borune V.", "Henry VIII") are spoken as ordinals ("the Fifth") by every engine, and compared that way, since Whisper writes the numeral back. That covers II to XXXIX after a capitalised name; "I" and a lone "X" are left alone, as are "Chapter IV", "World War II" and the like. A middle initial V ("John V. Smith") would be read as a number: respell it in `pronunciations` if a book has one.
+
 `tags_in_context` is for a narration tag that starts in lower case right after dialogue ("he whispered."), which sounds odd rendered alone. The narrator reads the last sentence of the dialogue plus the tag as one text, the tag is cut out at the quietest point before its first word, and the cut is checked at `tag_threshold` (0.9) because a cut can lose words. When no take gives a clean cut, the tag is rendered alone as before. Tags that start with a name ("Tessa muttered.") are left as they are. The check covers the words, not how natural the cut sounds.
 
 ### Chatterbox in `--engine hybrid`

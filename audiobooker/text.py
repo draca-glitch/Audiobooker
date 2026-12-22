@@ -51,6 +51,75 @@ def _expand_period_keeping_abbrev(text: str) -> str:
     return "".join(result)
 
 
+# --- Numbers in words ---------------------------------------------------
+
+_ONES = ("zero one two three four five six seven eight nine ten eleven twelve thirteen "
+         "fourteen fifteen sixteen seventeen eighteen nineteen").split()
+_TENS = "twenty thirty forty fifty sixty seventy eighty ninety".split()
+_ORDINAL = {"one": "first", "two": "second", "three": "third", "five": "fifth",
+            "eight": "eighth", "nine": "ninth", "twelve": "twelfth"}
+
+
+def number_words(n: int) -> str:
+    """Cardinal number in words, the way a narrator reads it (0 to 999 999 999)."""
+    if n < 20:
+        return _ONES[n]
+    if n < 100:
+        return _TENS[n // 10 - 2] + ("" if n % 10 == 0 else " " + _ONES[n % 10])
+    if n < 1000:
+        return _ONES[n // 100] + " hundred" + ("" if n % 100 == 0 else " " + number_words(n % 100))
+    for size, name in ((1_000_000, "million"), (1000, "thousand")):
+        if n >= size:
+            rest = n % size
+            return number_words(n // size) + " " + name + ("" if rest == 0 else " " + number_words(rest))
+    return str(n)
+
+
+def ordinal_words(n: int) -> str:
+    """Ordinal number in words: 5 -> "fifth", 23 -> "twenty third"."""
+    head, _, last = number_words(n).rpartition(" ")
+    if last in _ORDINAL:
+        last = _ORDINAL[last]
+    elif last.endswith("y"):
+        last = last[:-1] + "ieth"
+    else:
+        last += "th"
+    return f"{head} {last}".strip()
+
+
+# A regnal number: a capitalised name, then a Roman numeral from II to XXXIX.
+# "I" is the pronoun and a lone "X" is more often a letter (Malcolm X), so
+# neither is read as a number. Words that number things, not people, are
+# left alone, as is anything in capitals (a heading: CHAPTER IV).
+_ROMAN = {"I": 1, "V": 5, "X": 10}
+_NOT_A_NAME = frozenset(
+    "Chapter Part Book Volume Act Scene Section Appendix Canto Psalm Article Title "
+    "War Phase Type Class Mark Level Stage Grade Group Model Series Apollo Saturn "
+    "Vitamin Factor Schedule Episode Season Figure Table Plate The A An".split())
+_REGNAL = re.compile(r"\b([A-Z][a-z]+)\s+(X{0,3}(?:IX|IV|V?I{0,3}))\b(?!\.[A-Za-z])")
+
+
+def _roman_value(numeral: str) -> int:
+    total = 0
+    for ch, nxt in zip(numeral, numeral[1:] + " "):
+        v = _ROMAN[ch]
+        total += -v if _ROMAN.get(nxt, 0) > v else v
+    return total
+
+
+def expand_regnal(text: str) -> str:
+    """ "Ran Borune V." -> "Ran Borune the Fifth.": a TTS engine reads the
+    numeral as a letter, and Whisper writes a spoken "the Fifth" back as "V",
+    so both the text to speak and both sides of the check go through this."""
+    def repl(m: re.Match[str]) -> str:
+        name, numeral = m.group(1), m.group(2)
+        if numeral in ("", "I", "X") or name in _NOT_A_NAME:
+            return m.group(0)
+        words = ordinal_words(_roman_value(numeral)).replace(" ", "-")
+        return f"{name} the {words[0].upper()}{words[1:]}"
+    return _REGNAL.sub(repl, text)
+
+
 def fix_pronunciation(text: str, pronunciations: dict[str, str]) -> str:
     """Apply pronunciation overrides + general TTS-friendly punctuation fixes.
 
@@ -60,6 +129,8 @@ def fix_pronunciation(text: str, pronunciations: dict[str, str]) -> str:
       - removed thousands-separators in numbers
       - spelled-out unit abbreviations
     """
+    # Regnal numbers first, while "V." still ends in its own full stop.
+    text = expand_regnal(text)
     # Em-dash and en-dash → comma pause
     text = text.replace("—", ", ").replace("–", ", ")
     # Lengthen periods slightly for clearer phrasing. Skip common title

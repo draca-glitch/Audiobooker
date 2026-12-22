@@ -467,3 +467,46 @@ def compare_labels(paras: list[Para], a: dict[str, Any], b: dict[str, Any],
                 out.append({"quote": span.qid, "paragraph": para.pid, "first": one,
                             "second": two, "text": span.text[:90]})
     return out
+
+
+def named_speaker_conflicts(paras: list[Para], labels: dict[str, Any],
+                            names: dict[str, str]) -> list[dict[str, Any]]:
+    """Quotes whose label differs from the speaker the narration itself names
+    right beside them: `"..." Silk said` or `"..." asked Barak` after the
+    quote, `Silk said, "..."` before it.
+
+    `names` maps a lower-cased name or alias to its cast entry. No reading is
+    needed, so this catches a label list that slipped by one, and any plain
+    miss, at no cost. A pronoun tag ("he said") says nothing and is skipped.
+    """
+    if not names:
+        return []
+    alt = "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True))
+    verb = _SPEECH_VERB.pattern.strip("\\b")
+    after = re.compile(rf"^(?:(?P<a>{alt})\s+{verb}|{verb}\s+(?P<b>{alt}))\b", re.IGNORECASE)
+    before = re.compile(rf"(?:^|[\s,;])(?:(?P<a>{alt})\s+{verb}|{verb}\s+(?P<b>{alt}))[,:]?$",
+                        re.IGNORECASE)
+    quotes = {str(k).lstrip("qQ"): v for k, v in (labels.get("quotes") or {}).items()}
+    repaired = {str(k).lstrip("pP") for k in (labels.get("repairs") or {})}
+    out = []
+    for para in paras:
+        if para.broken or para.scene_break or para.heading or str(para.pid) in repaired:
+            continue
+        for i, span in enumerate(para.spans):
+            if span.kind != "quote" or str(span.qid) not in quotes:
+                continue
+            named = None
+            if i + 1 < len(para.spans) and para.spans[i + 1].kind == "narration":
+                m = after.match(para.spans[i + 1].text)
+                named = m and (m.group("a") or m.group("b"))
+            if not named and i > 0 and para.spans[i - 1].kind == "narration":
+                m = before.search(para.spans[i - 1].text)
+                named = m and (m.group("a") or m.group("b"))
+            if not named:
+                continue
+            named = names[named.lower()]
+            labelled = _speaker(quotes[str(span.qid)])[0]
+            if names.get(labelled.lower(), labelled).lower() != named.lower():
+                out.append({"quote": span.qid, "paragraph": para.pid, "labelled": labelled,
+                            "named": named, "text": span.text[:90]})
+    return out

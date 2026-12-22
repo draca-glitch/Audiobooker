@@ -30,28 +30,9 @@ from typing import Any, Callable
 import numpy as np
 
 from audiobooker.effects import resample
+from audiobooker.text import _ONES, expand_regnal, number_words
 
 Synth = Callable[[str, int], tuple[np.ndarray, int]]
-
-_ONES = ("zero one two three four five six seven eight nine ten eleven twelve thirteen "
-         "fourteen fifteen sixteen seventeen eighteen nineteen").split()
-_TENS = "twenty thirty forty fifty sixty seventy eighty ninety".split()
-
-
-def number_words(n: int) -> str:
-    """Cardinal number in words, the way a narrator reads it (0 to 999 999 999)."""
-    if n < 20:
-        return _ONES[n]
-    if n < 100:
-        return _TENS[n // 10 - 2] + ("" if n % 10 == 0 else " " + _ONES[n % 10])
-    if n < 1000:
-        return _ONES[n // 100] + " hundred" + ("" if n % 100 == 0 else " " + number_words(n % 100))
-    for size, name in ((1_000_000, "million"), (1000, "thousand")):
-        if n >= size:
-            rest = n % size
-            return number_words(n // size) + " " + name + ("" if rest == 0 else " " + number_words(rest))
-    return str(n)
-
 
 def _digits_to_words(match: re.Match[str]) -> str:
     digits = match.group(0).replace(",", "")
@@ -63,10 +44,13 @@ def _digits_to_words(match: re.Match[str]) -> str:
 def normalise(text: str) -> str:
     """Letters only, lower case, numbers spelled out: what the comparison sees.
 
+    Regnal numbers go the same way on both sides ("Henry V" and "Henry the
+    Fifth" compare equal).
+
     Whisper writes "1800" or "1,800" where the text has "eighteen hundred" or
     the other way round; spelling the digits out removes most of that noise.
     """
-    text = re.sub(r"\d[\d,]*\d|\d", _digits_to_words, text.lower())
+    text = re.sub(r"\d[\d,]*\d|\d", _digits_to_words, expand_regnal(text).lower())
     return re.sub(r"[^a-z]", "", text)
 
 
@@ -176,12 +160,18 @@ def cut_tag(samples: np.ndarray, sr: int, words: list[tuple[str, float]],
     return out
 
 
+def _words(text: str) -> list[str]:
+    return [w for w in (normalise(x) for x in text.split()) if w]
+
+
 class Verifier:
     """Transcribe, compare, retry. One instance per run; `log` collects what
     was checked so the run can report it."""
 
     def __init__(self, whisper: Any, seeds: list[int], threshold: float = 0.85,
-                 tag_threshold: float = 0.9, heard_as: dict[str, str] | None = None):
+                 tag_threshold: float = 0.9, heard_as: dict[str, str] | None = None,
+                 strict_words: int = 3, recheck: Any = None,
+                 takes: dict[str, int] | None = None):
         # Whisper rarely spells an invented name right ("Tesa" for Tessa), and in
         # a two-word line that alone fails the check: heard_as maps what it
         # writes to what the book says, whole words, before comparing.
@@ -193,6 +183,14 @@ class Verifier:
         self.seeds = list(seeds)
         self.threshold = float(threshold)
         self.tag_threshold = float(tag_threshold)
+        # A piece of this many words or fewer must match letter for letter: in
+        # "Silk said." one wrong word ("Sook said") still scores near 0.9.
+        self.strict_words = int(strict_words)
+        # A second, larger Whisper model that judges a take the first one
+        # failed, before another seed is spent on what was only a mishearing.
+        self.recheck = recheck
+        # Takes chosen by hand: piece text -> seed. Used as given, not checked.
+        self.takes = {" ".join(str(k).split()): int(v) for k, v in (takes or {}).items()}
         self.log: list[dict[str, Any]] = []
         self._lock = threading.Lock()
 
@@ -205,13 +203,42 @@ class Verifier:
         with self._lock:
             self.log.append(entry)
 
+    def _passes(self, text: str, heard: str, threshold: float) -> tuple[bool, float]:
+        score = similarity(text, heard)
+        if 0 < len(_words(text)) <= self.strict_words:
+            return normalise(text) == normalise(heard), score
+        return score >= threshold, score
+
+    def _judge(self, text: str, samples: np.ndarray, sr: int,
+               threshold: float) -> tuple[bool, float, str]:
+        """(passed, score, what was heard), asking the second model when the
+        first one fails the take."""
+        heard = self._hear(self.whisper.transcribe(samples, sr))
+        ok, score = self._passes(text, heard, threshold)
+        if not ok and self.recheck is not None:
+            again = self._hear(self.recheck.transcribe(samples, sr))
+            ok2, score2 = self._passes(text, again, threshold)
+            if ok2 or score2 > score:
+                return ok2, score2, again
+        return ok, score, heard
+
+    def forced_seed(self, text: str) -> int | None:
+        return self.takes.get(" ".join(text.split()))
+
     def best_take(self, text: str, synth: Synth) -> tuple[np.ndarray, int]:
         """Render text, trying the seeds in order until a take passes.
         When none passes, the closest take is kept and the log says so:
         a wrong word is better than a hole in the book, and a low score is
         sometimes only Whisper mishearing a name or a one-second line."""
+        forced = self.forced_seed(text)
+        if forced is not None:
+            samples, sr = synth(text, forced)
+            self._note(kind="piece", text=text, heard="", score=None, seed=forced,
+                       takes=1, passed=True, chosen=True)
+            return samples, sr
         best: tuple[float, np.ndarray, int, str, int] | None = None
         errors: list[str] = []
+        missing: set[str] | None = None
         for n, seed in enumerate(self.seeds, 1):
             try:
                 samples, sr = synth(text, seed)
@@ -220,18 +247,22 @@ class Verifier:
                     raise
                 errors.append(str(e))
                 continue
-            heard = self._hear(self.whisper.transcribe(samples, sr))
-            score = similarity(text, heard)
+            ok, score, heard = self._judge(text, samples, sr, self.threshold)
             if best is None or score > best[0]:
                 best = (score, samples, sr, heard, seed)
-            if score >= self.threshold:
+            if ok:
                 self._note(kind="piece", text=text, heard=heard, score=round(score, 3),
                            seed=seed, takes=n, passed=True)
                 return samples, sr
+            gone = set(_words(text)) - set(_words(heard))
+            missing = gone if missing is None else missing & gone
         if best is None:
             raise RuntimeError(f"every take was cut off ({errors[-1]}): {text[:60]!r}")
+        # A word no take got right is the engine's reading of that spelling,
+        # which another seed will not change: it needs a respelling.
+        suspect = sorted(w for w in text.split() if normalise(w) in (missing or ()))
         self._note(kind="piece", text=text, heard=best[3], score=round(best[0], 3),
-                   seed=best[4], takes=len(self.seeds), passed=False)
+                   seed=best[4], takes=len(self.seeds), passed=False, suspect=suspect)
         return best[1], best[2]
 
     def tag_in_context(self, lead: str, tag: str, synth: Synth) -> tuple[np.ndarray, int] | None:
@@ -250,12 +281,11 @@ class Verifier:
             piece = cut_tag(samples, sr, words, lead, tag)
             if piece is None or len(piece) < sr // 10:
                 continue
-            heard = self._hear(self.whisper.transcribe(piece, sr))
-            score = similarity(tag, heard)
+            ok, score, heard = self._judge(tag, piece, sr, self.tag_threshold)
             # The overall score barely moves when one short word of the lead
             # is left in front of a long tag, so the first word is checked too.
             first = normalise((heard.split() or [""])[0])
-            if score >= self.tag_threshold and first == normalise(tag.split()[0]):
+            if ok and first == normalise(tag.split()[0]):
                 self._note(kind="tag", text=tag, lead=lead, heard=heard, score=round(score, 3),
                            seed=seed, takes=tried, passed=True)
                 return piece, sr
@@ -269,6 +299,7 @@ class Verifier:
         return {
             "pieces": len(pieces),
             "retried": sum(1 for e in pieces if e["takes"] > 1 and e["passed"]),
+            "chosen": sum(1 for e in pieces if e.get("chosen")),
             "unresolved": sum(1 for e in pieces if not e["passed"]),
             "tags_in_context": sum(1 for e in tags if e["passed"]),
             "tags_plain": sum(1 for e in tags if not e["passed"]),

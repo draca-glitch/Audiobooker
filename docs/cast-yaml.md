@@ -262,9 +262,27 @@ verify:
   tags_in_context: false    # read lower-case tags after dialogue in context, then cut
   tag_threshold: 0.9
   heard_as: {}              # Whisper's spelling of a name -> the book's
+  strict_words: 3           # a piece this short must match letter for letter; 0 = off
+  recheck_model: null       # a larger model that re-judges failed takes; AUDIOBOOKER_WHISPER_RECHECK_MODEL wins
+  takes: {}                 # piece text -> seed, chosen by hand
 ```
 
 See [engines.md](engines.md).
+
+### `chapters` and `pronunciations` on a cast member
+
+```yaml
+cast:
+  Garion:
+    chatterbox_voice: teen.wav
+    pronunciations: {Rundorig: Rundorrig}     # for this voice only
+    chapters:
+      "1-3": {chatterbox_voice: child-boy.wav, speed: 1.05}
+```
+
+`chapters` gives a character other values for a range of chapters: a boy who grows up, a voice that changes after an injury. A range is `"3"`, `"1-3"`, `"4-"` (from 4 on), `"-3"`, or several with commas; when two ranges hold a chapter the later one wins. It may set `kokoro_voice`, `elevenlabs_voice`, `elevenlabs_settings`, `chatterbox_voice`, `engine`, `speed`, `effect` and `pronunciations`. The numbers are the ones `audiobooker-book --chapters` uses (the position in `book.yaml`, so a prologue is chapter 1). For a single chapter rendered with `audiobooker`, pass `--chapter N`.
+
+`pronunciations` on an entry are respellings for that voice alone, laid over the book's and the engine's.
 
 ### Programs come from the machine, not the cast file (0.6.0)
 
@@ -276,8 +294,8 @@ See [engines.md](engines.md).
 | `AUDIOBOOKER_FFPROBE` | ffprobe |
 | `AUDIOBOOKER_WHISPER_BIN` | whisper.cpp's `whisper-cli`, for `verify` |
 
-`--ffmpeg PATH` on the command line still wins. The same goes for paths: `AUDIOBOOKER_KOKORO_MODEL`, `AUDIOBOOKER_KOKORO_VOICES`, `AUDIOBOOKER_WHISPER_MODEL` and `AUDIOBOOKER_CHATTERBOX_URL`, when set on a machine, win over what the cast file says. Two reasons: a cast file may come from someone else and should not choose which program starts, and one cast file has to work on Linux and Windows, where the paths differ.
+`--ffmpeg PATH` on the command line still wins. The same goes for paths: `AUDIOBOOKER_KOKORO_MODEL`, `AUDIOBOOKER_KOKORO_VOICES`, `AUDIOBOOKER_WHISPER_MODEL`, `AUDIOBOOKER_WHISPER_RECHECK_MODEL` and `AUDIOBOOKER_CHATTERBOX_URL`, when set on a machine, win over what the cast file says. Two reasons: a cast file may come from someone else and should not choose which program starts, and one cast file has to work on Linux and Windows, where the paths differ.
 
-A bare program name is looked up on the PATH only, never in the current directory, and a cast file may not point `kokoro.model`, `kokoro.voices` or `verify.whisper_model` at a network path (`//host/...`).
+A bare program name is looked up on the PATH only, never in the current directory, and a cast file may not point `kokoro.model`, `kokoro.voices`, `verify.whisper_model` or `verify.recheck_model` at a network path (`//host/...`).
 
 Linux: `export AUDIOBOOKER_FFMPEG=/usr/local/bin/ffmpeg-nonfree`. Windows (PowerShell): `setx AUDIOBOOKER_FFMPEG "C:\tools\ffmpeg\bin\ffmpeg.exe"`, then open a new terminal.

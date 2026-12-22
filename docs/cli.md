@@ -15,6 +15,8 @@ audiobooker <chapter_file> --cast <cast.yaml> [options]
   --engine {kokoro,elevenlabs,hybrid}
                            TTS engine (default: kokoro)
   --format {aac,wav}       Output format (default: aac, produces .m4b audiobook container)
+  --chapter N              This chapter's number in the book, for cast entries
+                           with a `chapters` table.
   --workers N              Parallel render workers. Defaults to 4 when
                            ElevenLabs is in use (HTTP-bound, parallelizes well)
                            and 1 for Kokoro-only.

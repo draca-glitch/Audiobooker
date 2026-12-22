@@ -211,6 +211,13 @@ def write_qa_report(path: Path, rows: list[dict[str, Any]], failed: dict[int, st
                          "(the first reading is used):")
             lines += [f"  - quote {d['quote']}, paragraph {d['paragraph']}: {d['first']} / "
                       f"{d['second']}: \"{d['text']}\"" for d in diffs]
+        if row.get("named"):
+            lines.append(f"- {len(row['named'])} labels differ from the speaker the text "
+                         "names beside the quote:")
+        for d in row.get("named") or []:
+            lines.append(f"  - quote {d['quote']}, paragraph {d['paragraph']}: labelled "
+                         f"{d['labelled'] or '(none)'}, but the text beside it names "
+                         f"{d['named']}: \"{d['text']}\"")
         lines.append("")
     path.write_text("\n".join(lines), encoding="utf-8")
 
@@ -228,12 +235,13 @@ LABEL_SYSTEM = ("You attribute the quoted speech of a novel to its speakers. "
 
 
 def label_chapter(n: int, title: str, text: str, cfg: CastConfig, labels_dir: Path,
-                  mode: str, client_for, previous_tail: str, log: Log) -> tuple[list, list]:
+                  mode: str, client_for, previous_tail: str, log: Log) -> tuple[list, list, list]:
     """Segments for one chapter by the label method.
 
     Writes NNN.task.md. In "external" mode NNN.labels.json must already be
     there; in "labels" mode a missing one is asked of the model. Returns
-    (segments, differences from a second reading if one exists).
+    (segments, differences from a second reading if one exists, quotes whose
+    label differs from the speaker the narration names beside them).
     """
     paras = label.split_chapter(text)
     task = label.build_task(title, paras, _cast_for_readers(cfg), previous_tail)
@@ -278,7 +286,8 @@ def label_chapter(n: int, title: str, text: str, cfg: CastConfig, labels_dir: Pa
         except ValueError as e:
             differences = [{"quote": 0, "paragraph": 0, "first": "", "second": "",
                             "text": f"{second.name} could not be read: {e}"}]
-    return segments, differences
+    names = {**cfg.alias_map(), **{n.lower(): n for n in cfg.character_names()}}
+    return segments, differences, label.named_speaker_conflicts(paras, answer, names)
 
 
 def _md5(*parts: Any) -> str:
@@ -422,6 +431,7 @@ def run(args: argparse.Namespace) -> int:
     qa_rows = []
     labels_dir = workdir / "labels"
     differences: dict[int, list] = {}
+    named: dict[int, list] = {}
     if args.parser != "api":
         labels_dir.mkdir(exist_ok=True)
 
@@ -435,7 +445,7 @@ def run(args: argparse.Namespace) -> int:
             title = chapters[n - 1]["title"]
             tail = " ".join(all_texts[n - 2].split()[-150:]) if n > 1 else ""
             try:
-                parsed[n], differences[n] = label_chapter(
+                parsed[n], differences[n], named[n] = label_chapter(
                     n, title, texts[n], cfg, labels_dir, args.parser, client_for, tail, log)
             except (label.LabelError, FileNotFoundError) as e:
                 failed[n] = str(e)
@@ -445,11 +455,14 @@ def run(args: argparse.Namespace) -> int:
                 json.dumps({"key": "labels", "title": title, "segments": parsed[n]},
                            indent=1, ensure_ascii=False), encoding="utf-8")
             qa = chapter_qa(texts[n], parsed[n], cfg)
-            qa_rows.append({"n": n, "title": title, "qa": qa, "differences": differences[n]})
+            qa_rows.append({"n": n, "title": title, "qa": qa, "differences": differences[n],
+                            "named": named[n]})
             top = ", ".join(f"{k} {v}" for k, v in list(qa["speakers"].items())[:8])
             log(f"  chapter {n} ({title}): labels fit, every word kept. {top}"
                 + (f". Two readings differ on {len(differences[n])} quotes"
-                   if differences[n] else ""))
+                   if differences[n] else "")
+                + (f". {len(named[n])} labels differ from the speaker the text names"
+                   if named[n] else ""))
         waiting = [n for n, why in failed.items() if why.startswith("no labels yet")]
         if waiting:
             log(f"{len(waiting)} chapters wait for labels. The task files are in {labels_dir}; "
@@ -552,7 +565,8 @@ def run(args: argparse.Namespace) -> int:
             t0 = time.time()
             try:
                 render_chapter_audio(
-                    parsed[n], cfg, args.engine, workdir / "render" / f"{n:03d}", out,
+                    parsed[n], cfg.for_chapter(n), args.engine,
+                    workdir / "render" / f"{n:03d}", out,
                     kokoro, el_engine, workers=workers, before_segment=before_segment,
                     chatterbox=chatterbox, verifier=verifier,
                 )

@@ -127,7 +127,7 @@ def test_wrong_take_is_rendered_again_with_the_next_seed():
     samples, _ = v.best_take("Five hundred.", lambda t, s: engine.synth_piece(t, "n.wav", 1.0, s))
     assert [t["seed"] for t in engine.takes] == [42, 7]
     assert FakeWhisper(engine).transcribe(samples, SR) == "Five hundred."
-    assert v.summary() == {"pieces": 1, "retried": 1, "unresolved": 0,
+    assert v.summary() == {"pieces": 1, "retried": 1, "unresolved": 0, "chosen": 0,
                            "tags_in_context": 0, "tags_plain": 0}
 
 
@@ -215,7 +215,7 @@ def test_plan_marks_only_lower_case_tags_after_dialogue(cfg):
     plan = lambda i: _plan_segment(SEGMENTS[i], cfg, "chatterbox", None, SEGMENTS[i - 1] if i else None)
     assert plan(1)["context"] == "I think we can cross here,"
     assert "context" not in plan(3)  # starts with a name
-    assert "context" not in plan(0) and plan(0)["verify"] == [0.85, [42, 7, 99, 1234]]
+    assert "context" not in plan(0) and plan(0)["verify"] == [0.85, [42, 7, 99, 1234], 3]
     hud = _plan_segment({"type": "hud", "text": "Level up."}, cfg, "chatterbox")
     assert hud["engine"] == "kokoro" and "verify" not in hud
     cfg.verify["enabled"] = False
@@ -388,3 +388,172 @@ def test_token_is_not_sent_to_an_address_from_the_cast_file(tmp_path, monkeypatc
     monkeypatch.delenv("AUDIOBOOKER_CHATTERBOX_URL")
     p.write_text("chatterbox:\n  url: http://127.0.0.1:18391\n" + cast)
     assert make_chatterbox(load_cast(p), "chatterbox")._headers == {"Authorization": "Bearer secret"}
+
+
+# --- Lessons from the first whole book ----------------------------------
+
+def test_regnal_numbers_are_spoken_and_compared_as_ordinals():
+    from audiobooker.text import expand_regnal, fix_pronunciation, ordinal_words
+    assert expand_regnal("Ran Borune V.") == "Ran Borune the Fifth."
+    assert expand_regnal("Ran Borune XXIII was") == "Ran Borune the Twenty-third was"
+    assert expand_regnal("Henry VIII's wife") == "Henry the Eighth's wife"
+    assert [ordinal_words(n) for n in (1, 2, 3, 12, 20, 39)] == [
+        "first", "second", "third", "twelfth", "twentieth", "thirty ninth"]
+    # Not people, a pronoun, a letter, a heading: left as written.
+    for text in ("Chapter IV", "World War II", "And I said", "Malcolm X", "CHAPTER IV"):
+        assert expand_regnal(text) == text
+    assert "the Fifth" in fix_pronunciation("Ran Borune V. He ruled.", {})
+    # Whisper writes the numeral back; the book may have either form.
+    assert similarity("Ran Borune V.", "Ran Borune the Fifth") == 1.0
+    assert similarity("Ran Borune the Fifth.", "Ran Borune V.") == 1.0
+
+
+def test_a_short_piece_must_match_letter_for_letter():
+    text, wrong = "Barak shrugged slowly.", "Barak shrubbed slowly."
+    assert similarity(text, wrong) > 0.85  # the score alone lets it through
+    engine = FakeChatterbox({(text, 42): wrong})
+    v = _verifier(engine)
+    v.best_take(text, lambda t, s: engine.synth_piece(t, "n.wav", 1.0, s))
+    assert [t["seed"] for t in engine.takes] == [42, 7] and v.log[0]["passed"]
+    # Switched off, the first take passes on its score.
+    engine = FakeChatterbox({(text, 42): wrong})
+    v = _verifier(engine, strict_words=0)
+    v.best_take(text, lambda t, s: engine.synth_piece(t, "n.wav", 1.0, s))
+    assert len(engine.takes) == 1
+    # A longer piece keeps the score: one misheard name does not fail it.
+    text = "Silk said nothing at all for a while."
+    engine = FakeChatterbox({(text, 42): "Sook said nothing at all for a while."})
+    v = _verifier(engine)
+    v.best_take(text, lambda t, s: engine.synth_piece(t, "n.wav", 1.0, s))
+    assert len(engine.takes) == 1
+
+
+def test_a_word_wrong_in_every_take_is_named_for_a_respelling():
+    text = "Rundorig came running."
+    engine = FakeChatterbox({
+        (text, 42): "Runderidgee came running.",
+        (text, 7): "Runderidgee came.",
+        (text, 99): "Runderidgee came running.",
+    })
+    v = _verifier(engine)
+    v.best_take(text, lambda t, s: engine.synth_piece(t, "n.wav", 1.0, s))
+    assert v.log[0]["passed"] is False and v.log[0]["suspect"] == ["Rundorig"]
+
+
+class _ScriptedWhisper:
+    def __init__(self, heard):
+        self.heard, self.calls = heard, 0
+
+    def transcribe(self, samples, sr):
+        self.calls += 1
+        return self.heard
+
+
+def test_second_model_rejudges_a_failed_take_before_another_seed():
+    engine = FakeChatterbox()
+    small, large = _ScriptedWhisper("He side."), _ScriptedWhisper("He sighed.")
+    v = Verifier(small, [42, 7], recheck=large)
+    v.best_take("He sighed.", lambda t, s: engine.synth_piece(t, "n.wav", 1.0, s))
+    assert len(engine.takes) == 1 and v.log[0]["passed"] and v.log[0]["heard"] == "He sighed."
+    # A take the first model passes never reaches the second.
+    small, large = _ScriptedWhisper("He sighed."), _ScriptedWhisper("x")
+    Verifier(small, [42], recheck=large).best_take(
+        "He sighed.", lambda t, s: engine.synth_piece(t, "n.wav", 1.0, s))
+    assert large.calls == 0
+
+
+def test_a_take_chosen_by_hand_renders_only_its_own_segment(cfg, tmp_path):
+    engine = FakeChatterbox()
+    seg_dir = tmp_path / "segs"
+
+    def run():
+        v = make_verifier_for(cfg, engine)
+        return render_segments(SEGMENTS, seg_dir, cfg, "chatterbox", None, None,
+                               EffectRegistry(cfg.effects), chatterbox=engine, verifier=v)
+
+    def make_verifier_for(cfg, engine):
+        return Verifier(FakeWhisper(engine), [42, 7, 99, 1234], takes=cfg.verify.get("takes"))
+
+    run()
+    before = len(engine.takes)
+    cfg.verify["takes"] = {"Five hundred.": 99}
+    run()
+    new = engine.takes[before:]
+    assert [(t["text"], t["seed"]) for t in new] == [("Five hundred.", 99)]
+    report = json.loads((seg_dir / "verify-report.json").read_text(encoding="utf-8"))
+    assert [e for e in report if e.get("chosen")][0]["seed"] == 99
+
+
+def test_cache_key_does_not_depend_on_where_a_segment_stands(cfg):
+    from audiobooker.gen import _segment_cache_key
+    seg = dict(SEGMENTS[2])
+    plan = _plan_segment(seg, cfg, "chatterbox")
+    key = _segment_cache_key(seg, plan, None, cfg.pronunciations, 0.3)
+    # The same line after a chapter was re-cut: other neighbours, another index.
+    again = _plan_segment(dict(seg), cfg, "chatterbox", None, {"type": "narration", "text": "x"})
+    assert _segment_cache_key(dict(seg), again, None, cfg.pronunciations, 0.3) == key
+    assert _segment_cache_key({**seg, "text": "Six hundred."}, plan, None,
+                              cfg.pronunciations, 0.3) != key
+
+
+def test_chatterbox_without_the_check_warns(cfg, capsys, monkeypatch):
+    monkeypatch.delenv("AUDIOBOOKER_WHISPER_MODEL", raising=False)
+    cfg.verify["enabled"] = False
+    assert make_verifier(cfg, "chatterbox") is None
+    assert "verify.enabled is off" in capsys.readouterr().err
+    assert make_verifier(cfg, "kokoro") is None
+    assert capsys.readouterr().err == ""
+
+
+CHAPTER_CAST = """
+chatterbox:
+  kokoro_clips: "kokoro/{voice}.wav"
+cast:
+  narrator:
+    chatterbox_voice: michael_ref.wav
+  Garion:
+    chatterbox_voice: teen.wav
+    pronunciations: {Rundorig: Rundorrig}
+    chapters:
+      "1-3": {chatterbox_voice: child.wav, speed: 1.1}
+      "9-": {kokoro_voice: am_adam}
+  Durnik:
+    kokoro_voice: am_eric
+    chapters:
+      "2": {kokoro_voice: am_liam}
+"""
+
+
+def test_a_cast_entry_can_change_by_chapter(tmp_path):
+    from audiobooker.config import chapter_in
+    p = tmp_path / "cast.yaml"
+    p.write_text(CHAPTER_CAST, encoding="utf-8")
+    cfg = load_cast(p)
+    seg = {"type": "dialogue", "character": "Garion", "text": "Rundorig!"}
+    voice = lambda n, who="Garion": cfg.for_chapter(n).resolve_voice({**seg, "character": who}, "chatterbox")
+    assert [voice(n) for n in (1, 3, 4, 8)] == ["child.wav", "child.wav", "teen.wav", "teen.wav"]
+    assert cfg.for_chapter(2).resolve_speed(seg) == 1.1 and cfg.for_chapter(5).resolve_speed(seg) == 1.0
+    assert cfg.for_chapter(5) is cfg and cfg.cast["Garion"].chatterbox_voice == "teen.wav"
+    # An entry with its own clip keeps it when only the Kokoro voice changes;
+    # one that follows kokoro_clips follows it in the range too.
+    assert voice(9) == "teen.wav"
+    assert [voice(n, "Durnik") for n in (1, 2)] == ["kokoro/am_eric.wav", "kokoro/am_liam.wav"]
+    assert [chapter_in(s, 4) for s in ("4", "1-3", "4-", "-3", "1,4-6")] == [True, False, True, False, True]
+    for bad, match in (('"x-y": {speed: 1}', "chapter range"), ('"1": {aliases: [a]}', "may set")):
+        p.write_text(CHAPTER_CAST.replace('"2": {kokoro_voice: am_liam}', bad), encoding="utf-8")
+        with pytest.raises(ValueError, match=match):
+            load_cast(p)
+
+
+def test_a_respelling_can_belong_to_one_voice(tmp_path):
+    p = tmp_path / "cast.yaml"
+    p.write_text(CHAPTER_CAST, encoding="utf-8")
+    cfg = load_cast(p)
+    engine = FakeChatterbox()
+    segs = [{"type": "dialogue", "character": "Garion", "text": "Rundorig is here."},
+            {"type": "narration", "text": "Rundorig nodded slowly at that."}]
+    cfg.verify["enabled"] = True
+    render_segments(segs, tmp_path / "s", cfg, "chatterbox", None, None,
+                    EffectRegistry(cfg.effects), chatterbox=engine,
+                    verifier=Verifier(FakeWhisper(engine), [42]))
+    assert [t["text"] for t in engine.takes] == ["Rundorrig is here.", "Rundorig nodded slowly at that."]
