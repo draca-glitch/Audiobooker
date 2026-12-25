@@ -225,10 +225,15 @@ class ChatterboxEngine:
 
         try:
             data = with_retry(_call, what="chatterbox tts")
-        except httpx.ConnectError as e:
+        except (httpx.ConnectError, httpx.RemoteProtocolError, httpx.ReadError,
+                httpx.ReadTimeout) as e:
+            # Behind an SSH tunnel the port still accepts when the worker is
+            # gone, and a hung worker only times out. After the retries each
+            # of these means every later segment would fail the same way.
             raise WorkerDown(
-                f"Chatterbox worker at {self.url} is not reachable ({e}). Start it and "
-                "rerun; segments already rendered are kept.") from e
+                f"Chatterbox worker at {self.url} is not reachable or stopped answering "
+                f"({e.__class__.__name__}: {e}). Start it and rerun; segments already "
+                "rendered are kept.") from e
         samples, sr = sf.read(io.BytesIO(data), dtype="float32")
         if samples.ndim > 1:
             samples = samples.mean(axis=1)

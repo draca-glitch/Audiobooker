@@ -497,3 +497,59 @@ cast:
     assert plan({"type": "hud", "text": "Level up."}) == {
         "engine": "kokoro", "voice": "af_nova", "speed": 1.0, "effect": cfg.resolve_effect_name({"type": "hud"})}
     assert plan({"type": "dialogue", "character": "John", "text": "x"})["voice"] == "am_fenrir.wav"
+
+
+def test_a_worker_that_drops_the_connection_is_down(monkeypatch):
+    import socket
+
+    from audiobooker import retry
+    from audiobooker.tts import WorkerDown
+
+    monkeypatch.setattr(retry.time, "sleep", lambda s: None)
+    # What a dead worker behind an SSH tunnel looks like: the port still
+    # accepts, then the connection is closed with nothing sent.
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(8)
+    stop = threading.Event()
+
+    def accept_and_close():
+        listener.settimeout(0.1)
+        while not stop.is_set():
+            try:
+                conn, _ = listener.accept()
+            except OSError:
+                continue
+            conn.recv(65536)
+            conn.close()
+
+    thread = threading.Thread(target=accept_and_close, daemon=True)
+    thread.start()
+    try:
+        engine = ChatterboxEngine(f"http://127.0.0.1:{listener.getsockname()[1]}", timeout=5)
+        with pytest.raises(WorkerDown, match="rerun"):
+            engine.synth_piece("Hello there.", "a.wav")
+    finally:
+        stop.set()
+        thread.join()
+        listener.close()
+
+
+@pytest.mark.parametrize("error", ["ReadTimeout", "ReadError"])
+def test_a_worker_that_stops_answering_is_down(monkeypatch, error):
+    import httpx
+
+    from audiobooker import retry, tts
+    from audiobooker.tts import WorkerDown
+
+    calls = []
+
+    def post(*a, **kw):
+        calls.append(1)
+        raise getattr(httpx, error)("no answer")
+
+    monkeypatch.setattr(retry.time, "sleep", lambda s: None)
+    monkeypatch.setattr(tts.httpx, "post", post)
+    with pytest.raises(WorkerDown):
+        ChatterboxEngine("http://127.0.0.1:9").synth_piece("Hello there.", "a.wav")
+    assert len(calls) == 3  # only after the retries
