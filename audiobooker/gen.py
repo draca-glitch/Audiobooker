@@ -75,6 +75,7 @@ def parse_with_cast(
     client: LLMClient,
     parse_engine: str = "kokoro",
     on_chunk: Any = None,
+    style: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """parse_chapter with everything the cast file knows about the characters."""
     known = [(n, cfg.cast[n].aliases) for n in cfg.character_names()]
@@ -90,6 +91,7 @@ def parse_with_cast(
         title_pause=float(cfg.parser.get("title_pause", 1.2)),
         fallback_client=make_fallback_client(cfg, client),
         on_chunk=on_chunk,
+        style=style,
     )
 
 
@@ -956,12 +958,6 @@ def main():
         el_segments_path if args.engine in ("elevenlabs", "hybrid") else segments_path
     )
 
-    # Cache hit?
-    if output_path.exists() and not args.force:
-        print(f"CACHED: {output_path}")
-        print(output_path)
-        return
-
     # Step 1: parse chapter
     print(f"audiobooker {__version__}")
     print(f"Parsing chapter: {chapter_path.name} (hash: {content_hash})")
@@ -987,6 +983,38 @@ def main():
         print(json.dumps(segments, indent=2, ensure_ascii=False))
         return
 
+    # Cache hit? The output is current only for these segments, this cast
+    # file and this engine; the name of the file says none of that.
+    chatterbox = make_chatterbox(cfg, args.engine)
+    def _key(*parts: Any) -> str:
+        return hashlib.md5(
+            json.dumps(parts, sort_keys=True, ensure_ascii=False, default=str).encode()
+        ).hexdigest()
+
+    marker = {"key": _key(
+        segments, hashlib.md5(Path(args.cast).read_bytes()).hexdigest(), cfg.output,
+        args.engine, args.format, args.chapter, cfg.pronunciations, cfg.kokoro, cfg.sample_rate,
+    )}
+    if chatterbox is not None:
+        # The worker's clips and model count as well. With the worker off
+        # they cannot be asked, and a finished chapter is still a finished one.
+        try:
+            marker["worker"] = _key(chatterbox.voices(), chatterbox.model_version())
+        except RuntimeError:
+            pass
+    marker_path = output_dir / f"{hash_content(str(output_path.resolve()))}.rendered.json"
+    if output_path.exists() and not args.force:
+        try:
+            was = json.loads(marker_path.read_text(encoding="utf-8"))
+            done = was.get("key") == marker["key"] and (
+                "worker" not in marker or was.get("worker") == marker["worker"])
+        except (OSError, ValueError, AttributeError):
+            done = False
+        if done:
+            print(f"CACHED: {output_path}")
+            print(output_path)
+            return
+
     # Step 2: render audio
     if args.format == "aac":
         problem = encoder_problem(cfg.output)
@@ -1002,7 +1030,6 @@ def main():
     )
     seg_dir = output_dir / f"{content_hash}{suffix}-segments"
     kokoro, el_engine = make_engines(cfg, args.engine, threads=args.threads)
-    chatterbox = make_chatterbox(cfg, args.engine)
 
     t0 = time.time()
     try:
@@ -1014,6 +1041,7 @@ def main():
     except RuntimeError as e:
         print(f"ERROR: {e}", file=sys.stderr)
         sys.exit(1)
+    _write_atomic(marker_path, json.dumps(marker))
     print(f"Rendered and encoded in {time.time()-t0:.1f}s")
 
     size_mb = output_path.stat().st_size / (1024 * 1024)

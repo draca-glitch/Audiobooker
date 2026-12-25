@@ -41,7 +41,6 @@ from typing import Any
 import yaml
 
 from audiobooker import __version__, label
-from audiobooker.api import RefusalError
 from audiobooker.tts import WorkerDown
 from audiobooker.assemble import AssembleError, assemble_book
 from audiobooker.castgen import build_cast
@@ -54,6 +53,7 @@ from audiobooker.gen import (
     make_chatterbox,
     make_verifier,
     make_engines,
+    make_fallback_client,
     make_llm_client,
     parse_with_cast,
     render_chapter_audio,
@@ -67,6 +67,9 @@ PRICES = {
     "claude-sonnet-5-5": (2.00, 10.00),
     "claude-haiku-5-5": (0.10, 0.50),
 }
+
+
+_NARRATOR_TAGS = {"kokoro": "Audiobooker (Kokoro)", "chatterbox": "Audiobooker (Chatterbox)"}
 
 
 class Log:
@@ -254,7 +257,7 @@ def label_chapter(n: int, title: str, text: str, cfg: CastConfig, labels_dir: Pa
         try:
             answer = label.parse_labels_text(answer_path.read_text(encoding="utf-8"))
         except ValueError as e:
-            raise label.LabelError([f"{answer_path.name} is not valid JSON: {e}"]) from e
+            raise label.LabelError([f"{answer_path.name} cannot be used: {e}"]) from e
         segments = label.apply_labels(paras, answer, cfg.canonical, **pauses)
     elif mode == "external":
         raise FileNotFoundError(
@@ -269,8 +272,9 @@ def label_chapter(n: int, title: str, text: str, cfg: CastConfig, labels_dir: Pa
             try:
                 answer = label.parse_labels_text(c.chat(LABEL_SYSTEM, task))
                 segments = label.apply_labels(paras, answer, cfg.canonical, **pauses)
-            except (ValueError, RefusalError) as e:
-                errors.append(f"{c.model}: {e}")
+            except Exception as e:  # noqa: BLE001
+                # A cut-off answer or an HTTP error fails this model only.
+                errors.append(f"{c.model}: {e.__class__.__name__}: {e}")
                 continue
             answer_path.write_text(json.dumps(answer, indent=1, ensure_ascii=False),
                                    encoding="utf-8")
@@ -456,6 +460,10 @@ def run(args: argparse.Namespace) -> int:
                 failed[n] = str(e)
                 log(f"  chapter {n} ({title}): {failed[n]}")
                 continue
+            except Exception as e:  # noqa: BLE001
+                failed[n] = f"{e.__class__.__name__}: {e}"
+                log(f"  FAILED chapter {n} ({title}): {failed[n]}")
+                continue
             (seg_dir / f"{n:03d}.json").write_text(
                 json.dumps({"key": "labels", "title": title, "segments": parsed[n]},
                            indent=1, ensure_ascii=False), encoding="utf-8")
@@ -472,9 +480,18 @@ def run(args: argparse.Namespace) -> int:
         if waiting:
             log(f"{len(waiting)} chapters wait for labels. The task files are in {labels_dir}; "
                 "the answer format is at the top of each.")
+    # ElevenLabs acts on the "delivery" hint of a segment, so the parser is
+    # asked for it when that engine will speak.
+    parse_engine = "elevenlabs" if args.engine in ("elevenlabs", "hybrid") else "kokoro"
     for n in selected if args.parser == "api" else []:
         title = chapters[n - 1]["title"]
-        key = _md5(texts[n], known, cfg.features, cfg.parser)
+        # Each of these is added to the key only where it changes the parse,
+        # so segments parsed before stay valid.
+        base = [texts[n], known, cfg.features, cfg.parser,
+                *(["speech not in double quotes"]
+                  if profile["speech_not_in_double_quotes"] else [])]
+        with_delivery = _md5(*base, "delivery")
+        key = with_delivery if parse_engine == "elevenlabs" else _md5(*base)
         seg_path = seg_dir / f"{n:03d}.json"
         cached = None
         if seg_path.is_file() and n not in reparse:
@@ -482,7 +499,8 @@ def run(args: argparse.Namespace) -> int:
                 cached = json.loads(seg_path.read_text(encoding="utf-8"))
             except json.JSONDecodeError:
                 cached = None
-        if cached and cached.get("key") == key:
+        # Segments that carry delivery hints serve the other engines too.
+        if cached and cached.get("key") in (key, with_delivery):
             parsed[n] = cached["segments"]
         else:
             if client is None:
@@ -490,7 +508,7 @@ def run(args: argparse.Namespace) -> int:
             log(f"Parsing chapter {n}/{len(chapters)}: {title} "
                 f"({len(texts[n].split())} words, {client.model})")
             try:
-                parsed[n] = parse_with_cast(texts[n], cfg, client)
+                parsed[n] = parse_with_cast(texts[n], cfg, client, parse_engine, style=profile)
             except Exception as e:  # noqa: BLE001
                 failed[n] = f"{e.__class__.__name__}: {e}"
                 log(f"  FAILED chapter {n}: {failed[n]}")
@@ -601,9 +619,12 @@ def run(args: argparse.Namespace) -> int:
         return 1
 
     # 5. Assemble
-    book.setdefault("narrator", {"kokoro": "Audiobooker (Kokoro)",
-                                 "chatterbox": "Audiobooker (Chatterbox)"}.get(args.engine, "Audiobooker"))
-    book.setdefault("comment", f"Narrated by audiobooker {__version__} / {args.engine}")
+    # The tags name the engine of this run. A value an earlier run put there
+    # is replaced; anything else in book.yaml was written by hand and stays.
+    if book.get("narrator") in (None, "Audiobooker", *_NARRATOR_TAGS.values()):
+        book["narrator"] = _NARRATOR_TAGS.get(args.engine, "Audiobooker")
+    if re.fullmatch(r"(Narrated by audiobooker \S+ / \w+)?", str(book.get("comment") or "")):
+        book["comment"] = f"Narrated by audiobooker {__version__} / {args.engine}"
     manifest_path.write_text(yaml.safe_dump(book, sort_keys=False, allow_unicode=True),
                              encoding="utf-8")
     safe_title = re.sub(r'[\\/:*?"<>|]+', " ", str(book.get("title") or "book")).strip()

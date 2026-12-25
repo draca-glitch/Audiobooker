@@ -310,6 +310,17 @@ def _clean_aliases(raw: list[Any]) -> list[str]:
 _LINE_BANDS = {"1-5": 3, "5-20": 12, "20-100": 60, "100+": 150}
 
 
+def _drop_shared_aliases(people: list[dict[str, Any]]) -> None:
+    """A name two characters are both called ("the king", "cousin") tells
+    nobody apart, so neither keeps it."""
+    owners: dict[str, int] = {}
+    for person in people:
+        for a in {_key(x) for x in [person["name"]] + person["aliases"]}:
+            owners[a] = owners.get(a, 0) + 1
+    for person in people:
+        person["aliases"] = [a for a in person["aliases"] if owners[_key(a)] == 1]
+
+
 def load_characters(path: str | Path) -> tuple[list[dict[str, Any]], dict[str, str]]:
     """Read a character list someone (a person or an assistant that read the
     book) wrote by hand, in place of the model survey.
@@ -336,14 +347,7 @@ def load_characters(path: str | Path) -> tuple[list[dict[str, Any]], dict[str, s
             "notes": str(c.get("notes") or "").strip(),
         })
     people.sort(key=lambda x: -x["lines"])
-    # A name two characters are both called ("the king", "cousin") tells
-    # nobody apart, so neither keeps it.
-    owners: dict[str, int] = {}
-    for person in people:
-        for a in {_key(x) for x in [person["name"]] + person["aliases"]}:
-            owners[a] = owners.get(a, 0) + 1
-    for person in people:
-        person["aliases"] = [a for a in person["aliases"] if owners[_key(a)] == 1]
+    _drop_shared_aliases(people)
     words: dict[str, str] = {}
 
     def gather(node: Any) -> None:
@@ -398,6 +402,7 @@ def build_cast(
         log(f"Cast survey over {len(files)} chapters with {client.model}...")
         characters, words = survey(client, files, log=log)
         people = merge_people(client, characters, existing, log=log)
+        _drop_shared_aliases(people)
 
     known = {_key(n): n for n in existing}
     for n, aliases in existing.items():
@@ -406,6 +411,12 @@ def build_cast(
 
     new_people = []
     for person in people:
+        name = person["name"]
+        if _key(name) == "narrator" or name.startswith("_"):
+            # These entries are the cast file's own; a speaker the survey
+            # calls by such a name must not replace one.
+            log(f"  Cast: the surveyed speaker {name!r} is left out, the name is reserved")
+            continue
         match = known.get(_key(person["name"])) or next(
             (known[_key(a)] for a in person["aliases"] if _key(a) in known), None
         )

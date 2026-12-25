@@ -216,7 +216,12 @@ def assemble_book(
         cmd += ["-map", "0:a", "-map_metadata", "1", "-map_chapters", "1", "-c:a", "copy"]
         if with_cover:
             cmd += ["-map", "2:v", "-c:v", "copy", "-disposition:v:0", "attached_pic"]
-        return cmd + ["-movflags", "+faststart", "-f", "ipod", output_path]
+        return cmd + ["-movflags", "+faststart", "-f", "ipod", part_path]
+
+    # Written beside the output and moved into place when whole, so a failed
+    # run never replaces a finished book with half of one.
+    out = Path(output_path)
+    part_path = str(out.with_name(out.stem + ".part" + out.suffix))
 
     # Assemble: concat + chapter markers, no re-encoding (copy codec).
     # Wrap in try/finally so temp files are always cleaned up, even if
@@ -230,8 +235,10 @@ def assemble_book(
                   file=sys.stderr)
             cover_path = None
             result = subprocess.run(_command(False), capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if result.returncode == 0:
+            os.replace(part_path, output_path)
     finally:
-        for tmp in (concat_path, metadata_path):
+        for tmp in (concat_path, metadata_path, part_path):
             try:
                 os.unlink(tmp)
             except OSError:

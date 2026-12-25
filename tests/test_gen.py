@@ -252,3 +252,91 @@ def test_gap_change_invalidates_cache_key(cast_cfg):
     k1 = _segment_cache_key(seg, plan, None, {}, gap=0.35)
     k2 = _segment_cache_key(seg, plan, None, {}, gap=0.75)
     assert k1 != k2  # neighbor edits change the gap; cached WAV must re-render
+
+
+def test_main_cache_hit_needs_the_same_cast_and_text(tmp_path, monkeypatch, capsys):
+    import sys
+    from types import SimpleNamespace
+
+    from audiobooker import gen
+
+    chapter = tmp_path / "ch.txt"
+    chapter.write_text("The road was long and nobody spoke at all.\n")
+    cast = tmp_path / "cast.yaml"
+    voices = []
+
+    class Recorder(FakeKokoro):
+        def synth(self, text, voice, speed=1.0):
+            voices.append((voice, text))
+            return super().synth(text, voice, speed)
+
+    def write_cast(voice):
+        cast.write_text(f"cast:\n  narrator: {{kokoro_voice: {voice}}}\n"
+                        f"engine_defaults:\n  output_dir: {tmp_path / 'out'}\n")
+
+    monkeypatch.setattr(gen, "make_engines", lambda cfg, engine, threads=None: (Recorder(), None))
+    # Pure narration: the client is built but never asked.
+    monkeypatch.setattr(gen, "make_llm_client", lambda cfg, model=None: SimpleNamespace(
+        model="m", with_model=lambda model: None))
+
+    def run(*extra):
+        monkeypatch.setattr(sys, "argv", ["audiobooker", str(chapter), "--cast", str(cast),
+                                          "--format", "wav", *extra])
+        gen.main()
+        return capsys.readouterr().out
+
+    write_cast("am_michael")
+    assert "Done:" in run()
+    assert "CACHED" in run() and len(voices) == 1
+
+    write_cast("bm_george")
+    assert "CACHED" not in run()
+    assert voices[-1][0] == "bm_george"
+
+    fixed = str(tmp_path / "chapter.wav")
+    assert "Done:" in run("--output", fixed)
+    assert "CACHED" in run("--output", fixed)
+    chapter.write_text("The road was short and everybody sang.\n")
+    assert "CACHED" not in run("--output", fixed)
+    assert voices[-1][1].startswith("The road was short")
+    assert "CACHED" in run("--output", fixed)
+
+
+def test_main_cache_hit_with_the_chatterbox_worker_off(tmp_path, monkeypatch, capsys):
+    import sys
+    from types import SimpleNamespace
+
+    from audiobooker import gen
+
+    chapter = tmp_path / "ch.txt"
+    chapter.write_text("The road was long and nobody spoke at all.\n")
+    cast = tmp_path / "cast.yaml"
+    cast.write_text("cast:\n  narrator: {kokoro_voice: am_michael, engine: kokoro}\n"
+                    f"engine_defaults:\n  output_dir: {tmp_path / 'out'}\n")
+    worker = {"up": True, "clip": "sha-1"}
+
+    class Worker:
+        def voices(self):
+            if not worker["up"]:
+                raise RuntimeError("Chatterbox worker did not answer /voices")
+            return {"a.wav": {"sha256": worker["clip"]}}
+
+        def model_version(self):
+            return "turbo@1"
+
+    monkeypatch.setattr(gen, "make_chatterbox", lambda cfg, engine: Worker())
+    monkeypatch.setattr(gen, "make_engines", lambda cfg, engine, threads=None: (FakeKokoro(), None))
+    monkeypatch.setattr(gen, "make_llm_client", lambda cfg, model=None: SimpleNamespace(
+        model="m", with_model=lambda model: None))
+
+    def run():
+        monkeypatch.setattr(sys, "argv", ["audiobooker", str(chapter), "--cast", str(cast),
+                                          "--format", "wav", "--engine", "chatterbox"])
+        gen.main()
+        return capsys.readouterr().out
+
+    assert "Done:" in run()
+    worker["up"] = False
+    assert "CACHED" in run()  # a finished chapter needs no worker
+    worker.update(up=True, clip="sha-2")
+    assert "CACHED" not in run()  # a new clip under the old name does

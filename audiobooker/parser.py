@@ -240,6 +240,7 @@ def _call_parser(
     engine: str,
     known: list[tuple[str, list[str]]] | None = None,
     context: dict[str, Any] | None = None,
+    note: str = "",
 ) -> list[dict[str, Any]]:
     system_prompt = build_system_prompt(features, engine)
     extra_reminder = ""
@@ -253,7 +254,7 @@ def _call_parser(
         'REMINDER: Every time you see text between a closing " and an opening ", '
         "that text is NARRATION — a separate narration segment. Never skip it, "
         "never merge the two quoted sections into one dialogue segment."
-        f"{extra_reminder}{_known_block(known)}{_context_block(context)}"
+        f"{extra_reminder}{note}{_known_block(known)}{_context_block(context)}"
         f"\n\nTEXT TO PARSE:\n{text}"
     )
     raw = client.chat(system_prompt, user_prompt)
@@ -270,15 +271,16 @@ _SEGMENT_KEYS = ("type", "text", "character", "gender", "delivery")
 
 
 def _alnum_len(s: str) -> int:
-    return len(re.sub(r"[^0-9A-Za-z]", "", s))
+    return sum(1 for ch in s if ch.isalnum())
 
 
-# Parsed segments legitimately lose some characters (stripped quotation
-# marks, HUD bracket rewrites, entity voice comments), so coverage below
-# 1.0 is normal. Falling under this ratio means actual sentences vanished,
-# which the prompt forbids and no recovery should paper over.
-_COVERAGE_THRESHOLD = 0.75
-_COVERAGE_MIN_CHARS = 500
+# Segments carry the letters and digits of the source: quotation marks,
+# brackets and other punctuation are stripped or rewritten, and the voice
+# comment of an entity line is left out of the count below. The margin
+# allows a model that respells a word; a loss smaller than it (a short
+# sentence out of a long passage) still passes this check.
+_COVERAGE_THRESHOLD = 0.97
+_VOICE_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
 
 
 def _check_coverage(source_text: str, segments: list[dict[str, Any]]) -> None:
@@ -287,10 +289,11 @@ def _check_coverage(source_text: str, segments: list[dict[str, Any]]) -> None:
     Catches every silent-loss mode at once: truncated JSON that recovery
     closed early, an LLM that summarized instead of splitting, or a model
     that skipped a span. Raising sends parse_chapter to its half-and-half
-    fallback instead of letting an incomplete audiobook render.
+    fallback instead of letting an incomplete audiobook render. Short
+    passages are checked like long ones, in any script.
     """
-    in_len = _alnum_len(source_text)
-    if in_len < _COVERAGE_MIN_CHARS:
+    in_len = _alnum_len(_VOICE_COMMENT.sub("", source_text))
+    if not in_len:
         return
     out_len = sum(
         _alnum_len(str(s.get("text", "")))
@@ -299,16 +302,23 @@ def _check_coverage(source_text: str, segments: list[dict[str, Any]]) -> None:
     )
     if out_len < in_len * _COVERAGE_THRESHOLD:
         raise ValueError(
-            f"parser output covers only {out_len}/{in_len} alphanumeric chars "
-            f"({out_len / in_len:.0%}) of the chapter; content was dropped"
+            f"parser output covers only {out_len}/{in_len} letters and digits "
+            f"({out_len / in_len:.0%}) of the passage; content was dropped"
         )
 
 
 # --- Post-processing ----------------------------------------------------
 
 
-def postprocess_segments(segments: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Fix common LLM mistakes: split merged dialogue, recover dropped narration, dedupe."""
+def postprocess_segments(
+    segments: list[dict[str, Any]], source: str | None = None
+) -> list[dict[str, Any]]:
+    """Fix common LLM mistakes: split merged dialogue, recover dropped narration, dedupe.
+
+    source: the text the segments were parsed from. A segment that repeats
+    the one before it is dropped only when the source has those words less
+    often than the segments do.
+    """
     fixed: list[dict[str, Any]] = []
     for seg in segments:
         if not isinstance(seg, dict) or "type" not in seg or "text" not in seg:
@@ -359,33 +369,46 @@ def postprocess_segments(segments: list[dict[str, Any]]) -> list[dict[str, Any]]
         else:
             fixed.append(seg)
 
+    source_words = _words(source) if source else ""
     deduped: list[dict[str, Any]] = []
     for seg in fixed:
         if deduped and seg["text"].strip():
             prev = deduped[-1]
-            if prev["text"].strip() == seg["text"].strip():
+            same = prev["text"].strip() == seg["text"].strip()
+            prev_clean = prev["text"].strip().strip('",.')
+            seg_clean = seg["text"].strip().strip('",.')
+            near = (
+                bool(prev_clean) and prev_clean == seg_clean
+                and {prev["type"], seg["type"]} == {"narration", "dialogue"}
+            )
+            if (same or near) and not _said_again(deduped, seg, source_words):
                 if seg["type"] == "dialogue" and prev["type"] == "narration":
                     deduped[-1] = seg
                 continue
-            prev_clean = prev["text"].strip().strip('",.')
-            seg_clean = seg["text"].strip().strip('",.')
-            if prev_clean and seg_clean:
-                if (
-                    prev["type"] == "narration"
-                    and seg["type"] == "dialogue"
-                    and prev_clean == seg_clean
-                ):
-                    deduped[-1] = seg
-                    continue
-                if (
-                    prev["type"] == "dialogue"
-                    and seg["type"] == "narration"
-                    and prev_clean == seg_clean
-                ):
-                    continue
         deduped.append(seg)
 
     return deduped
+
+
+def _words(text: str) -> str:
+    return " ".join(re.findall(r"\w+", text.lower()))
+
+
+def _said_again(kept: list[dict[str, Any]], seg: dict[str, Any], source_words: str) -> bool:
+    """True when a segment repeating the one before it is the text's own
+    repetition (an echoed "No.", a refrain) and not the model's slip."""
+    key = _words(seg["text"])
+    if not source_words or not key:
+        # Nothing to check against: repeated speech is kept.
+        return seg["type"] == "dialogue" and kept[-1]["type"] == "dialogue"
+    run = 0
+    for prev in reversed(kept):
+        if _words(prev["text"]) != key:
+            break
+        run += 1
+    # Consecutive segments are consecutive words of the source.
+    repeated = " ".join([key] * (run + 1))
+    return re.search(rf"(?<!\w){re.escape(repeated)}(?!\w)", source_words) is not None
 
 
 # --- Chunking -----------------------------------------------------------
@@ -473,12 +496,13 @@ def _parse_piece(
     known: list[tuple[str, list[str]]] | None,
     context: dict[str, Any] | None,
     depth: int = 0,
+    note: str = "",
 ) -> list[dict[str, Any]]:
     """Parse one piece of text: each model in turn, then the piece in halves."""
     errors: list[str] = []
     for client in clients:
         try:
-            return _call_parser(client, piece, features, engine, known, context)
+            return _call_parser(client, piece, features, engine, known, context, note)
         except Exception as e:  # noqa: BLE001
             errors.append(f"{getattr(client, 'model', 'model')}: {e.__class__.__name__}: {e}")
             print(f"  Parse attempt failed ({errors[-1]})", file=sys.stderr)
@@ -489,10 +513,22 @@ def _parse_piece(
             f"starting {piece[:80]!r}: " + " | ".join(errors)
         )
     print(f"  Splitting the passage in half ({len(piece)} chars)...", file=sys.stderr)
-    seg_a = _parse_piece(first, clients, features, engine, known, context, depth + 1)
+    seg_a = _parse_piece(first, clients, features, engine, known, context, depth + 1, note)
     ctx_b = _context_after(first, seg_a)
-    seg_b = _parse_piece(second, clients, features, engine, known, ctx_b, depth + 1)
+    seg_b = _parse_piece(second, clients, features, engine, known, ctx_b, depth + 1, note)
     return seg_a + seg_b
+
+
+_UNMARKED_SPEECH_NOTE = (
+    "\n\nNOTE: this book does not mark speech with double quotation marks. Speech is "
+    "set in single quotation marks ('...') or opens with a dash. Treat it exactly as "
+    "quoted speech: the spoken words, without their marks, are dialogue, and everything "
+    "else is narration."
+)
+
+
+# What a line of speech opens with in such a book.
+_SPEECH_OPENERS = ("'", "\u2018", "-", "\u2013", "\u2014")
 
 
 def _needs_model(text: str, features: dict[str, bool]) -> bool:
@@ -535,6 +571,7 @@ def parse_chapter(
     title_pause: float = 1.2,
     fallback_client: LLMClient | None = None,
     on_chunk: Any = None,
+    style: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Parse a chapter into segments.
 
@@ -542,8 +579,12 @@ def parse_chapter(
     the cast's names. alias_map: lower-cased name or alias -> cast name,
     applied to the result as a safety net. The last segment before a scene
     break gets "pause_after" (seconds). on_chunk(done, total) reports
-    progress.
+    progress. style: the book's label.style_profile; when it says the speech
+    is not in double quotation marks, no chunk can be told to be pure
+    narration from here, so every chunk goes to the model.
     """
+    unmarked = bool(style and style.get("speech_not_in_double_quotes"))
+    note = _UNMARKED_SPEECH_NOTE if unmarked else ""
     # Typographic double quotes would slip past the quote handling below.
     chapter_text = chapter_text.replace("\u201c", '"').replace("\u201d", '"')
     clients = [client] + ([fallback_client] if fallback_client is not None else [])
@@ -559,6 +600,7 @@ def parse_chapter(
         and "\n" not in paragraphs[0].strip()
         and not is_scene_break(paragraphs[0])
         and not _needs_model(paragraphs[0], features)
+        and not (unmarked and paragraphs[0].lstrip()[:1] in _SPEECH_OPENERS)
     ):
         segments.append({"type": "narration", "text": paragraphs.pop(0).strip(),
                          "pause_after": float(title_pause)})
@@ -567,15 +609,16 @@ def parse_chapter(
     chunks = chunk_text(chapter_text, chunk_words)
     context: dict[str, Any] | None = None
     for n, (chunk, scene_break_after) in enumerate(chunks, 1):
-        if not _needs_model(chunk, features):
+        if not unmarked and not _needs_model(chunk, features):
             # Pure narration: nothing to attribute, so no model call.
             part = [{"type": "narration", "text": " ".join(para.split())}
                     for para in chunk.split("\n\n") if para.strip()]
         else:
             if len(chunks) > 1:
                 print(f"  Parsing part {n}/{len(chunks)} ({len(chunk.split())} words)...")
-            raw = _parse_piece(presplit_quotes(chunk), clients, features, engine, known, context)
-            part = _split_paragraphs(postprocess_segments(raw))
+            raw = _parse_piece(presplit_quotes(chunk), clients, features, engine, known, context,
+                               note=note)
+            part = _split_paragraphs(postprocess_segments(raw, source=chunk))
         if alias_map:
             for seg in part:
                 name = seg.get("character")

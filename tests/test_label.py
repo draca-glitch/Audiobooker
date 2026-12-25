@@ -139,3 +139,10 @@ def test_labels_are_checked_against_the_speaker_the_text_names():
     paras = label.split_chapter(text)
     other = {"quotes": {"1": "Garion", "2": "Silk", "3": "Garion", "4": "Garion"}}
     assert label.named_speaker_conflicts(paras, other, names) == []
+
+
+def test_a_repair_must_keep_the_words_in_any_script():
+    paras = label.split_chapter('Он сказал "стой и не двигайся.')
+    assert paras[0].broken
+    with pytest.raises(label.LabelError):
+        label.apply_labels(paras, {"repairs": {"1": [{"type": "narration", "text": "Он сказал"}]}})

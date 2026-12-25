@@ -98,7 +98,7 @@ class Para:
 
 
 def _alnum(s: str) -> str:
-    return re.sub(r"[^0-9A-Za-z]", "", s)
+    return "".join(ch for ch in s if ch.isalnum())
 
 
 def normalise(text: str) -> str:
@@ -223,6 +223,7 @@ def style_profile(chapter_texts: list[str]) -> dict[str, Any]:
                        f"{p['single_quote_speech']} single-quoted lines)")
     if p["single_quote_speech"] > p["speech_paragraphs"]:
         reasons.append("speech appears to be in single quotation marks")
+    p["speech_not_in_double_quotes"] = bool(reasons)
     if p["broken_share"] > 0.08:
         reasons.append(f"{p['broken_share']:.0%} of the speech paragraphs have damaged quoting")
     p["fits_labels"] = not reasons
@@ -310,6 +311,9 @@ def parse_labels_text(raw: str) -> dict[str, Any]:
     data = json.loads(raw[start:end + 1])
     if not isinstance(data, dict):
         raise ValueError("the answer is not a JSON object")
+    for key, kind in (("quotes", dict), ("repairs", dict), ("unquoted", list)):
+        if data.get(key) is not None and not isinstance(data[key], kind):
+            raise ValueError(f'"{key}" must be a JSON {"object" if kind is dict else "array"}')
     return data
 
 
@@ -392,7 +396,9 @@ def apply_labels(
             repaired_quotes.update(str(s.qid) for s in para.spans if s.kind == "quote")
             built = []
             for piece in pieces:
-                text = " ".join(str((piece or {}).get("text") or "").split()).strip(' "')
+                if not isinstance(piece, dict):
+                    continue  # the word check below then reports the repair
+                text = " ".join(str(piece.get("text") or "").split()).strip(' "')
                 if not text:
                     continue
                 if str(piece.get("type")) == "dialogue":

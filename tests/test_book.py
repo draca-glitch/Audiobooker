@@ -1,6 +1,7 @@
 """Chunking, cast-aware parsing, model fallback, config additions, whole-book run."""
 
 import json
+import re
 import types
 
 import numpy as np
@@ -8,7 +9,7 @@ import pytest
 import yaml
 
 from audiobooker import book as book_mod
-from audiobooker.api import RefusalError
+from audiobooker.api import RefusalError, TruncatedOutputError
 from audiobooker.assemble import build_metadata
 from audiobooker.book import chapter_qa, estimate, parse_chapter_selection
 from audiobooker.castgen import assign_voices, build_cast
@@ -327,3 +328,229 @@ def test_hybrid_sends_only_characters_with_an_elevenlabs_voice_there(tmp_path):
     assert plan("Garion")["engine"] == "elevenlabs" and plan("Garion")["voice_id"] == "voice-id-1"
     assert plan("Faldor") == {"engine": "kokoro", "voice": "am_liam", "speed": 1.0, "effect": None}
     assert _plan_segment({"type": "narration", "text": "x"}, cfg, "hybrid")["engine"] == "kokoro"
+
+
+class LabelClient(EchoClient):
+    """Answers a label task: every numbered quote is Belgarath's."""
+
+    def __init__(self, model="main", fail=None, answer=None):
+        super().__init__(model, fail)
+        self.answer = answer
+
+    def with_model(self, model):
+        return LabelClient(model)
+
+    def chat(self, system, user):
+        self.prompts.append(user)
+        self.usage["calls"] += 1
+        if self.fail is not None:
+            raise self.fail
+        if self.answer is not None:
+            return self.answer
+        ids = dict.fromkeys(re.findall(r"<q(\d+)>", user))
+        return json.dumps({"quotes": {i: "Belgarath" for i in ids}})
+
+
+def test_labels_mode_asks_the_model_and_writes_the_answers(tmp_path, monkeypatch):
+    clients = []
+
+    def fake_client(cfg, model=None):
+        clients.append(LabelClient())
+        return clients[-1]
+
+    monkeypatch.setattr(book_mod, "make_llm_client", fake_client)
+    cast = _cast_file(tmp_path)
+    assert book_mod.run(_args(tmp_path, cast=str(cast), parser="labels", stop_after="parse")) == 0
+    work = tmp_path / "work"
+    assert sorted(p.name for p in (work / "labels").glob("*.labels.json")) == [
+        "001.labels.json", "002.labels.json", "003.labels.json"]
+    segs = json.loads((work / "segments" / "002.json").read_text(encoding="utf-8"))["segments"]
+    assert {"type": "dialogue", "character": "Belgarath", "text": "Garion,"} in segs
+    assert clients and clients[0].usage["calls"] == 3
+
+
+@pytest.mark.parametrize("fail, answer", [
+    (TruncatedOutputError("stopped at max_tokens"), None),
+    (None, '{"quotes": ["Belgarath"]}'),
+    (None, json.dumps({"quotes": {}, "repairs": {str(n): ["not an object"] for n in range(1, 9)}})),
+])
+def test_a_bad_label_answer_fails_its_chapter_only(tmp_path, monkeypatch, fail, answer):
+    seen = []
+
+    def fake_client(cfg, model=None):
+        # The main model fails on everything; its fallback answers properly.
+        seen.append(LabelClient(fail=fail, answer=answer))
+        return seen[-1]
+
+    monkeypatch.setattr(book_mod, "make_llm_client", fake_client)
+    cast = _cast_file(tmp_path)
+    assert book_mod.run(_args(tmp_path, cast=str(cast), parser="labels", stop_after="parse")) == 0
+    assert (tmp_path / "work" / "labels" / "002.labels.json").is_file()
+
+    # With no second model the chapters fail one by one and the run reports them.
+    monkeypatch.setattr(book_mod, "make_fallback_client", lambda cfg, c: None)
+    other = tmp_path / "other"
+    other.mkdir()
+    assert book_mod.run(_args(other, cast=str(cast), parser="labels", stop_after="parse")) == 1
+    report = (other / "work" / "qa-report.md").read_text(encoding="utf-8")
+    assert "Chapter 1:" in report and "Chapter 3:" in report
+
+
+def test_a_hand_written_labels_file_of_the_wrong_shape_is_reported(tmp_path):
+    cast = _cast_file(tmp_path)
+    assert book_mod.run(_args(tmp_path, cast=str(cast), parser="external", stop_after="ingest")) == 0
+    labels = tmp_path / "work" / "labels"
+    labels.mkdir()
+    (labels / "002.labels.json").write_text('{"quotes": ["Belgarath"]}', encoding="utf-8")
+    assert book_mod.run(_args(tmp_path, cast=str(cast), parser="external", stop_after="parse")) == 1
+    report = (tmp_path / "work" / "qa-report.md").read_text(encoding="utf-8")
+    assert "Chapter 2: 002.labels.json" in report
+
+
+SINGLE = (f"<h2>Chapter Three</h2><p>{NARR}</p><p>'Where is the boy now?' Wolf asked.</p>"
+          "<p>'In the stable, of course.' Pol said.</p><p>'Then fetch him here.' he said.</p>")
+
+
+def test_speech_outside_double_quotes_still_goes_to_the_model(tmp_path, monkeypatch):
+    from audiobooker import label
+    from tests.test_epub import _page
+
+    text = NARR + "\n\n'Where is the boy now?' Wolf asked.\n\n'In the stable, of course.' Pol said."
+    profile = label.style_profile([text])
+    assert profile["speech_not_in_double_quotes"] and not profile["fits_labels"]
+    client = EchoClient()
+    parse_chapter(text, client, {}, style=profile)
+    assert len(client.prompts) == 1 and "single quotation marks" in client.prompts[0]
+    assert not label.style_profile([NARR + "\n\n" + TALK_A])["speech_not_in_double_quotes"]
+    # A short line of speech at the top is not taken for a chapter heading.
+    opening = EchoClient()
+    segs = parse_chapter("'Where is he?' Ann asked.\n\n" + NARR, opening, {}, style=profile)
+    assert "pause_after" not in segs[0] and "'Where is he?'" in opening.prompts[0]
+
+    clients = []
+
+    def fake_client(cfg, model=None):
+        clients.append(EchoClient())
+        return clients[-1]
+
+    monkeypatch.setattr(book_mod, "make_llm_client", fake_client)
+    cast = _cast_file(tmp_path)
+    args = dict(epub=str(make_epub(tmp_path / "s.epub", extra={"300.xhtml": _page(SINGLE)})),
+                cast=str(cast), stop_after="parse")
+    # The label method refuses the book and points at api mode, which then reads all of it.
+    assert book_mod.run(_args(tmp_path, parser="labels", **args)) == 1
+    assert "Use --parser api" in (tmp_path / "work" / "run.log").read_text(encoding="utf-8")
+    assert book_mod.run(_args(tmp_path, **args)) == 0
+    asked = "\n".join(clients[0].prompts)
+    assert "Where is the boy now?" in asked and "seven Gods dwelt" in asked
+
+
+class SurveyClient(EchoClient):
+    """A cast survey that answers a fixed list of characters and merges nothing."""
+
+    def __init__(self, people):
+        super().__init__()
+        self.people = people
+
+    def chat(self, system, user):
+        if "Group the entries" in system:
+            return "[]"
+        return json.dumps([{"kind": "character", "gender": "female", "lines": 5, **p}
+                           for p in self.people])
+
+
+def test_cast_survey_never_replaces_reserved_or_existing_entries(tmp_path):
+    chapter = tmp_path / "c.txt"
+    chapter.write_text(NARR)
+    cast = tmp_path / "cast.yaml"
+    cast.write_text("cast:\n  narrator: {kokoro_voice: bm_fable, speed: 0.9}\n"
+                    "  _male_fallback: {kokoro_voice: am_onyx}\n")
+    client = SurveyClient([{"name": "narrator"}, {"name": "Narrator"}, {"name": "_male_fallback"},
+                           {"name": "Ann"}])
+    result = build_cast(client, [str(chapter)], cast, log=lambda m: None)
+    data = yaml.safe_load(cast.read_text(encoding="utf-8"))["cast"]
+    assert result["added"] == ["Ann"]
+    assert data["narrator"] == {"kokoro_voice": "bm_fable", "speed": 0.9}
+    assert data["_male_fallback"] == {"kokoro_voice": "am_onyx"} and "Narrator" not in data
+
+
+def test_cast_survey_drops_an_alias_two_people_share(tmp_path):
+    chapter = tmp_path / "c.txt"
+    chapter.write_text(NARR)
+    cast = tmp_path / "cast.yaml"
+    client = SurveyClient([{"name": "Ann", "aliases": ["Father", "Annie"]},
+                           {"name": "Bob", "aliases": ["Father"], "gender": "male"}])
+    build_cast(client, [str(chapter)], cast, log=lambda m: None)
+    data = yaml.safe_load(cast.read_text(encoding="utf-8"))["cast"]
+    assert data["Ann"]["aliases"] == ["Annie"] and "aliases" not in data["Bob"]
+    assert "father" not in load_cast(cast).alias_map()
+
+
+def test_a_failed_assemble_leaves_the_earlier_book_alone(tmp_path, monkeypatch):
+    from audiobooker import assemble
+
+    (tmp_path / "001.m4b").write_bytes(b"chapter audio")
+    manifest = tmp_path / "book.yaml"
+    manifest.write_text(yaml.safe_dump({"title": "T", "chapters": [{"title": "One", "file": "001.m4b"}]}))
+    out = tmp_path / "T.m4b"
+    out.write_bytes(b"the good book")
+    monkeypatch.setattr(assemble, "probe_duration_ms", lambda path, ffprobe="ffprobe": 1000)
+
+    def ffmpeg(ok):
+        def run(cmd, **kw):
+            open(cmd[-1], "wb").write(b"new book" if ok else b"half a bo")
+            return types.SimpleNamespace(returncode=0 if ok else 1, stderr="No space left on device")
+        return run
+
+    monkeypatch.setattr(assemble.subprocess, "run", ffmpeg(False))
+    with pytest.raises(assemble.AssembleError, match="No space left"):
+        assemble.assemble_book(str(manifest), str(out))
+    assert out.read_bytes() == b"the good book"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["001.m4b", "T.m4b", "book.yaml"]
+
+    monkeypatch.setattr(assemble.subprocess, "run", ffmpeg(True))
+    assemble.assemble_book(str(manifest), str(out))
+    assert out.read_bytes() == b"new book"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["001.m4b", "T.m4b", "book.yaml"]
+
+
+def test_narrator_tag_follows_the_engine_of_the_run(tmp_path, monkeypatch):
+    monkeypatch.setattr(book_mod, "make_llm_client", lambda cfg, model=None: EchoClient())
+    monkeypatch.setattr(book_mod, "make_engines", lambda cfg, engine, threads=None: (FakeKokoro(), None))
+    cast = str(_cast_file(tmp_path))
+    manifest = tmp_path / "work" / "book.yaml"
+
+    def tags(**over):
+        assert book_mod.run(_args(tmp_path, cast=cast, **over)) == 0
+        book = yaml.safe_load(manifest.read_text(encoding="utf-8"))
+        return book["narrator"], book["comment"]
+
+    assert tags() == ("Audiobooker (Kokoro)", f"Narrated by audiobooker {book_mod.__version__} / kokoro")
+    assert tags(engine="hybrid") == ("Audiobooker", f"Narrated by audiobooker {book_mod.__version__} / hybrid")
+    # What someone wrote into book.yaml by hand stays.
+    book = yaml.safe_load(manifest.read_text(encoding="utf-8"))
+    book.update(narrator="Jane Reader", comment="Read for the family")
+    manifest.write_text(yaml.safe_dump(book, sort_keys=False))
+    assert tags() == ("Jane Reader", "Read for the family")
+
+
+def test_elevenlabs_runs_ask_the_parser_for_delivery(tmp_path, monkeypatch):
+    clients = []
+
+    def fake_client(cfg, model=None):
+        clients.append(EchoClient())
+        return clients[-1]
+
+    monkeypatch.setattr(book_mod, "make_llm_client", fake_client)
+    cast = str(_cast_file(tmp_path))
+    run = lambda engine: book_mod.run(_args(tmp_path, cast=cast, engine=engine, stop_after="parse"))
+    calls = lambda: sum(c.usage["calls"] for c in clients)
+
+    assert run("kokoro") == 0
+    assert calls() == 1 and '"delivery"' not in clients[0].prompts[0]
+    # Segments parsed without delivery hints are parsed again for ElevenLabs...
+    assert run("hybrid") == 0
+    assert calls() == 2 and '"delivery" field' in clients[-1].prompts[0]
+    # ...and those serve every engine afterwards.
+    assert run("kokoro") == 0 and run("elevenlabs") == 0
+    assert calls() == 2
