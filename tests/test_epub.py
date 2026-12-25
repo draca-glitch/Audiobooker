@@ -24,8 +24,11 @@ def _page(body: str) -> str:
     )
 
 
-def make_epub(path):
-    """A Calibre-style export: numeric file names whose sort order is NOT the reading order."""
+def make_epub(path, extra=None):
+    """A Calibre-style export: numeric file names whose sort order is NOT the reading order.
+
+    extra: more pages, file name -> XHTML, added at the end of the spine.
+    """
     files = {
         "titlepage.xhtml": _page('<div><img src="cover.jpg" alt="Cover of the book"/></div>'),
         "4.xhtml": _page("<p>Copyright 1982 by the author. All rights reserved. "
@@ -48,6 +51,10 @@ def make_epub(path):
     spine = ["titlepage", "f4", "f12", "f13", "f20", "f25", "f116", "f120"]
     ids = {"titlepage": "titlepage.xhtml", "f4": "4.xhtml", "f12": "12.xhtml", "f13": "13.xhtml",
            "f20": "20.xhtml", "f25": "25.xhtml", "f116": "116.xhtml", "f120": "120.xhtml"}
+    for name, content in (extra or {}).items():
+        files[name] = content
+        spine.append("x" + name.split(".")[0])
+        ids[spine[-1]] = name
     manifest = "".join(
         f'<item id="{i}" href="{h}" media-type="application/xhtml+xml"/>' for i, h in ids.items()
     )
@@ -194,3 +201,77 @@ def test_helpers():
     assert fix_caps_opening("IT WAS I who said so") == "It was I who said so"
     assert fix_caps_opening("NASA launched") == "NASA launched"
     assert spoken_title("PART ONE - SENDARIA") == "Part One. Sendaria."
+    assert spoken_title("Part One: Sendaria") == "Part One. Sendaria."
+    assert spoken_title("Part One\u2014Sendaria") == "Part One. Sendaria."
+    assert spoken_title("Chapter Twenty-One") == "Chapter Twenty-One."
+    assert spoken_title("CHAPTER FORTY-TWO") == "Chapter Forty-Two."
+    assert spoken_title("Chapter 1- The Farm") == "Chapter 1. The Farm."
+
+
+def test_running_header_is_cut_but_never_the_story(tmp_path):
+    cuts = []
+    keep = lambda text, **kw: strip_running_header([text], ["My Book"], cuts=cuts, **kw)
+    # A chapter named after a character usually starts with that name.
+    assert keep("Bran climbed the tower.", headings=["Bran"]) == ["Bran climbed the tower."]
+    assert keep("The boy ran for the gate.", headings=["The Boy"]) == ["The boy ran for the gate."]
+    assert keep("BRAN CLIMBED the tower.", headings=["Bran"]) == ["BRAN CLIMBED the tower."]
+    assert keep("My Book was all he owned.") == ["My Book was all he owned."]
+    assert keep("Chapter one of his life had ended.", headings=["Chapter One"]) == [
+        "Chapter one of his life had ended."]
+    assert strip_running_header(["I, Claudius, am writing."], [], headings=["I"]) == [
+        "I, Claudius, am writing."]
+    assert keep("My Book, as he called it, was thin.") == ["My Book, as he called it, was thin."]
+    assert cuts == []
+    assert keep("BRAN Bran climbed the tower.", headings=["Bran"]) == ["Bran climbed the tower."]
+    assert keep("Chapter Twenty-One The road went on.", headings=["Chapter Twenty-One"]) == [
+        "The road went on."]
+    assert strip_running_header(["Bran", "He woke."], [], headings=["Bran"], cuts=cuts) == ["He woke."]
+    assert cuts == ["BRAN", "Chapter Twenty-One", "Bran"]
+
+    out = tmp_path / "book"
+    book = ingest(make_epub(tmp_path / "b.epub", extra={
+        "200.xhtml": _page(f"<h2>Bran</h2><p>Bran climbed the tower before dawn.</p><p>{BODY}</p>"),
+        "201.xhtml": _page(f"<h2>The Boy</h2><p>The boy ran for the gate.</p><p>{BODY}</p>"),
+    }), out)
+    bran, boy = ((out / c["text"]).read_text(encoding="utf-8") for c in book["chapters"][-2:])
+    assert bran.startswith("Bran.\n\nBran climbed the tower before dawn.")
+    assert boy.startswith("The Boy.\n\nThe boy ran for the gate.")
+    report = yaml.safe_load((out / "ingest-manifest.yaml").read_text(encoding="utf-8"))
+    removed = {s["href"].split("/")[-1]: s.get("header_removed") for s in report["spine"]}
+    assert removed["25.xhtml"] == ["Pawn of Prophecy", "Chapter One"]
+    assert removed["12.xhtml"] == ["Pawn of Prophecy"] and removed["200.xhtml"] is None
+
+
+def test_page_marks_and_note_numbers_go_but_their_text_stays():
+    dropped = []
+    paras, _ = extract_text(
+        '<body><div class="page-break-before"><p>Kept text here.</p></div>'
+        '<p>On the 1<sup>st</sup> day<sup>2</sup> he<span class="pagenum">17</span> left'
+        '<span class="page-break">xii</span>.</p><div class="pagebreak"><p>18</p></div>'
+        '<table><tr><td>Dear Ann,</td></tr><tr><td>come home.</td></tr></table>'
+        '<p>The end.</p></body>', dropped=dropped)
+    assert paras == ["Kept text here.", "On the 1st day he left.", "The end."]
+    marks = ('<p>He went <span class="pagenum"><a id="Page_12">[Pg 12]</a></span>home<sup>a</sup>.</p>'
+             '<p>1984 <span class="pagenum"><div>12</div></span> was the year.</p>')
+    assert extract_text(marks)[0][0] == "He went home."
+    assert "1984" in " ".join(extract_text(marks)[0])
+    assert dropped == [{"element": "table", "words": 4, "text": "Dear Ann, come home."}]
+
+
+def test_a_long_chapter_is_not_front_matter_for_its_title(tmp_path):
+    out = tmp_path / "book"
+    long = f"<p>{BODY}</p>" * 6
+    book = ingest(make_epub(tmp_path / "b.epub", extra={
+        "200.xhtml": _page(f"<h2>Cover Story</h2>{long}"),
+        "201.xhtml": _page(f"<h2>Cover Story</h2><p>{BODY}</p>"),
+        "202.xhtml": _page(f"<h2>Dedication</h2>{long}"),
+        "203.xhtml": _page(f"<h2>About the Author and His Dogs</h2>{long}"),
+        "204.xhtml": _page(f"<h2>Chapter Nine</h2><p>{BODY}</p><table><tr><td>A letter.</td></tr></table>"),
+    }), out)
+    assert [c["title"] for c in book["chapters"]][3:] == ["Cover Story", "Chapter Nine"]
+    report = yaml.safe_load((out / "ingest-manifest.yaml").read_text(encoding="utf-8"))
+    by_file = {s["href"].split("/")[-1]: s for s in report["spine"]}
+    assert [by_file[f"20{n}.xhtml"]["decision"] for n in range(5)] == [
+        "chapter", "skip", "skip", "skip", "chapter"]
+    assert by_file["204.xhtml"]["dropped"] == [{"element": "table", "words": 2, "text": "A letter."}]
+    assert "dropped" not in by_file["200.xhtml"]

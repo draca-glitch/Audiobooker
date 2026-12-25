@@ -67,6 +67,8 @@ _SKIP_TITLE = re.compile(
     re.IGNORECASE,
 )
 
+_SKIP_TITLE_MAX_WORDS = 600
+
 # File names that give the same away when there is no title at all.
 _SKIP_HREF = re.compile(
     r"(cover|title_?page|copyright|toc|contents|nav|alsoby|also_by|"
@@ -89,7 +91,10 @@ _BLOCK_TAGS = {
     "h1", "h2", "h3", "h4", "h5", "h6", "dd", "dt", "figcaption", "body",
 }
 _HEADING_TAGS = {"h1", "h2", "h3", "h4", "h5", "h6"}
-_DROP_TAGS = {"script", "style", "head", "nav", "sup", "svg", "figure", "table"}
+_DROP_TAGS = {"script", "style", "head", "nav", "svg", "figure", "table"}
+# Dropped with their words, which the ingest report then lists.
+_REPORT_TAGS = {"figure", "table"}
+_VOID_TAGS = ("br", "img", "hr", "meta", "link", "input")
 _SCENE_RE = re.compile(r"^[\s*#~\u2022\u00b7\u2726\u2756\u25c6\-\u2013\u2014_]{1,40}$")
 _PAGE_CLASS = re.compile(r"page[-_ ]?(num|break|number)|pagenum", re.IGNORECASE)
 _BREAK_CLASS = re.compile(
@@ -97,6 +102,12 @@ _BREAK_CLASS = re.compile(
     re.IGNORECASE,
 )
 _NOTE_MARK = re.compile(r" ?\[\d{1,3}\]")
+# What a page marker or a note marker holds. Anything else inside such an
+# element is text of the book and stays.
+_PAGE_NUMBER = re.compile(
+    r"[\W_]*(?:(?:pg|page|p)\b[\W_]*)?(?:\d+|[ivxlcdm]+)?[\W_]*", re.IGNORECASE)
+# A single letter is a note mark too; an ordinal ("1st") has two.
+_NOTE_NUMBER = re.compile(r"[\W_\d]*|[\W_]*[A-Za-z][\W_]*")
 
 # No single file inside a book comes near this; a larger one is an archive
 # built to exhaust memory.
@@ -175,6 +186,8 @@ class SpineItem:
     landmark: str | None = None
     headings: list[str] = field(default_factory=list)
     paragraphs: list[str] = field(default_factory=list)
+    header_removed: list[str] = field(default_factory=list)
+    dropped: list[dict[str, Any]] = field(default_factory=list)
     decision: str = ""  # chapter | part | skip
     reason: str = ""
 
@@ -209,6 +222,12 @@ class _TextExtractor(HTMLParser):
         self._drop_stack: list[str] = []
         self._heading_depth = 0
         self._block_is_heading = False
+        # Open page-marker and <sup> elements: [tag, same tags open inside,
+        # place in the buffer, paragraphs so far, what counts as a marker].
+        self._held: list[list[Any]] = []
+        self.dropped: list[dict[str, Any]] = []
+        self._drop_root = ""
+        self._drop_text: list[str] = []
 
     def _flush(self) -> None:
         text = _NOTE_MARK.sub("", re.sub(r"\s+", " ", "".join(self._buf))).strip()
@@ -227,23 +246,29 @@ class _TextExtractor(HTMLParser):
         cls = a.get("class") or ""
         etype = a.get("epub:type") or a.get("role") or ""
         if self._drop_depth:
-            if tag not in ("br", "img", "hr", "meta", "link", "input"):
+            self._drop_text.append(" ")
+            if tag not in _VOID_TAGS:
                 self._drop_stack.append(tag)
                 self._drop_depth += 1
             return
         drop = (
             tag in _DROP_TAGS
-            or "pagebreak" in etype
             or "noteref" in etype
             or "doc-noteref" in etype
-            or _PAGE_CLASS.search(cls) is not None
             or (tag in ("a", "span") and _NOTE_CLASS.search(cls) is not None)
         )
         if drop:
-            if tag not in ("br", "img", "hr", "meta", "link", "input"):
+            if tag not in _VOID_TAGS:
                 self._drop_stack.append(tag)
                 self._drop_depth = 1
+                self._drop_root, self._drop_text = tag, []
             return
+        page = "pagebreak" in etype or _PAGE_CLASS.search(cls) is not None
+        if page and tag in _VOID_TAGS:
+            return
+        if self._held and self._held[-1][0] == tag:
+            self._held[-1][1] += 1
+        hold = _PAGE_NUMBER if page else _NOTE_NUMBER if tag == "sup" else None
         if tag == "hr" or (tag in ("p", "div") and _BREAK_CLASS.search(cls)):
             self._flush()
             self.paragraphs.append((SCENE_BREAK, False))
@@ -262,13 +287,36 @@ class _TextExtractor(HTMLParser):
             self._block_is_heading = True
         if self.keep_italics and tag in ("i", "em"):
             self._buf.append("*")
+        if hold is not None:
+            self._held.append([tag, 0, len(self._buf), len(self.paragraphs), hold])
+
+    def _release(self, at: int, count: int, marker: re.Pattern) -> None:
+        """At the end of a page-marker or <sup> element: take it out when it
+        held a number and nothing else."""
+        if len(self.paragraphs) > count:
+            if at:
+                return  # text from before the element went out with its paragraphs
+            at = 0
+        inside = [t for t, _ in self.paragraphs[count:]] + ["".join(self._buf[at:])]
+        if all(marker.fullmatch(t.strip()) for t in inside):
+            del self.paragraphs[count:]
+            del self._buf[at:]
 
     def handle_endtag(self, tag):
         if self._drop_depth:
             if self._drop_stack and self._drop_stack[-1] == tag:
                 self._drop_stack.pop()
                 self._drop_depth -= 1
+                text = " ".join("".join(self._drop_text).split())
+                if not self._drop_depth and self._drop_root in _REPORT_TAGS and text:
+                    self.dropped.append({"element": self._drop_root, "words": len(text.split()),
+                                         "text": text[:300]})
             return
+        if self._held and self._held[-1][0] == tag:
+            if self._held[-1][1]:
+                self._held[-1][1] -= 1
+            else:
+                self._release(*self._held.pop()[2:])
         if self.keep_italics and tag in ("i", "em"):
             self._buf.append("*")
         if tag in _BLOCK_TAGS:
@@ -278,6 +326,7 @@ class _TextExtractor(HTMLParser):
 
     def handle_data(self, data):
         if self._drop_depth:
+            self._drop_text.append(data)
             return
         if self._heading_depth:
             self._block_is_heading = True
@@ -288,15 +337,20 @@ class _TextExtractor(HTMLParser):
         self._flush()
 
 
-def extract_text(xhtml: str, keep_italics: bool = False) -> tuple[list[str], list[str]]:
+def extract_text(
+    xhtml: str, keep_italics: bool = False, dropped: list[dict[str, Any]] | None = None
+) -> tuple[list[str], list[str]]:
     """Return (paragraphs, headings) of one XHTML document, in order.
 
     Headings are left out of the paragraphs. Consecutive scene breaks and
-    scene breaks at the edges are collapsed away.
+    scene breaks at the edges are collapsed away. dropped, when given,
+    receives the tables and figures that were left out, with their words.
     """
     parser = _TextExtractor(keep_italics=keep_italics)
     parser.feed(xhtml)
     parser.close()
+    if dropped is not None:
+        dropped.extend(parser.dropped)
     headings = [t for t, is_h in parser.paragraphs if is_h and t != SCENE_BREAK]
     paragraphs: list[str] = []
     for text, is_h in parser.paragraphs:
@@ -317,43 +371,82 @@ def _norm(s: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", s.lower()).strip()
 
 
-def strip_running_header(paragraphs: list[str], candidates: list[str]) -> list[str]:
+_NUMBER_WORD = (
+    r"(?:\d+|[ivxlcdm]+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
+    r"thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|"
+    r"fifty|sixty|seventy|eighty|ninety|hundred|and)"
+)
+_CHAPTER_FORM = re.compile(rf"chapter(?: {_NUMBER_WORD})+")
+
+
+def _set_as_header(head: str, rest: str) -> bool:
+    """A heading run into the paragraph: in capitals, the text after it is not."""
+    # One capital letter ("I", "A") is how many sentences begin.
+    if sum(ch.isalpha() for ch in head) < 2 or head != head.upper():
+        return False
+    nxt = rest.split(None, 1)[0] if rest.strip() else ""
+    letters = "".join(ch for ch in nxt if ch.isalpha())
+    # Capitals that go on are an opening set in capitals, which is story text.
+    return bool(nxt) and not (len(letters) > 1 and letters.isupper())
+
+
+def strip_running_header(
+    paragraphs: list[str],
+    candidates: list[str],
+    headings: list[str] | tuple[str, ...] = (),
+    cuts: list[str] | None = None,
+) -> list[str]:
     """Remove a book title or chapter heading repeated at the top of the text.
 
     Some exports put "Book Title Chapter Eighteen" in front of every file.
-    Each candidate is removed when the text starts with it, as a whole
-    paragraph or as the leading words of the first paragraph.
+    Each candidate (the book title) is removed when the text starts with it,
+    as a whole paragraph or as the leading words of the first paragraph.
+
+    headings are the chapter's own titles. A chapter named "Bran" often
+    begins "Bran climbed the tower", so a heading is removed only as a whole
+    paragraph, or from the front of one when it is a "Chapter N" form or is
+    set in capitals. Nothing is cut from the front of a sentence that goes
+    on in lower case. cuts, when given, receives every piece of text that
+    was removed.
     """
-    cands = sorted({_norm(c) for c in candidates if c and _norm(c)}, key=len, reverse=True)
+    free = {_norm(c) for c in candidates if c and _norm(c)}
+    own = {_norm(h) for h in headings if h and _norm(h)} - free
+    cands = sorted(free | own, key=len, reverse=True)
     out = list(paragraphs)
     for _ in range(6):
         if not out or out[0] == SCENE_BREAK:
             break
         first = out[0]
-        hit = None
-        for cand in cands:
-            n = _norm(first)
-            if n == cand:
-                hit = ("whole", cand)
-                break
-            if n.startswith(cand + " "):
-                hit = ("prefix", cand)
-                break
-        if hit is None:
-            break
-        if hit[0] == "whole":
+        n = _norm(first)
+        if n in cands:
+            if cuts is not None:
+                cuts.append(first)
             out.pop(0)
             continue
-        # Cut the same number of words off the front of the paragraph.
-        want = len(hit[1].split())
-        cut = 0
-        seen = 0
-        for m in re.finditer(r"\S+", first):
-            if _norm(m.group()):
-                seen += len(_norm(m.group()).split())
-            cut = m.end()
-            if seen >= want:
+        cut = None
+        for cand in cands:
+            if not n.startswith(cand + " "):
+                continue
+            # The same number of words off the front of the paragraph.
+            want = len(cand.split())
+            end = 0
+            seen = 0
+            for m in re.finditer(r"\S+", first):
+                if _norm(m.group()):
+                    seen += len(_norm(m.group()).split())
+                end = m.end()
+                if seen >= want:
+                    break
+            rest = first[end:].lstrip(" .:-\u2013\u2014")
+            if next((ch for ch in rest if ch.isalpha()), "").islower():
+                continue  # the sentence goes on: these words are the story's
+            if cand in free or _CHAPTER_FORM.fullmatch(cand) or _set_as_header(first[:end], rest):
+                cut = end
                 break
+        if cut is None:
+            break
+        if cuts is not None:
+            cuts.append(first[:cut])
         rest = first[cut:].lstrip(" .:-\u2013\u2014")
         if rest:
             out[0] = rest
@@ -394,7 +487,8 @@ def spoken_title(title: str) -> str:
     t = re.sub(r"\s+", " ", title).strip()
     if t.isupper():
         t = t.title()
-    t = re.sub(r"\s*[-\u2013\u2014:]\s*", ". ", t)
+    # A hyphen inside a word ("Twenty-One") is part of the word.
+    t = re.sub(r"\s+-\s*|\s*-\s+|\s*[\u2013\u2014:]\s*", ". ", t)
     if t and t[-1] not in ".!?":
         t += "."
     return t
@@ -567,7 +661,8 @@ def read_epub(path: str | Path, keep_italics: bool = False) -> tuple[Book, zipfi
             item.decision, item.reason = "skip", f"could not be read from the EPUB ({e})"
             book.items.append(item)
             continue
-        item.paragraphs, item.headings = extract_text(raw, keep_italics=keep_italics)
+        item.paragraphs, item.headings = extract_text(raw, keep_italics=keep_italics,
+                                                      dropped=item.dropped)
         if itemref.attrib.get("linear", "yes") == "no":
             item.decision, item.reason = "skip", "spine item marked linear=no"
         book.items.append(item)
@@ -575,6 +670,17 @@ def read_epub(path: str | Path, keep_italics: bool = False) -> tuple[Book, zipfi
 
 
 # --- Classification -----------------------------------------------------
+
+
+def _skip_by_title(title: str, words: int) -> bool:
+    """Front or back matter by its title. One of the single words ("Cover",
+    "Credits") at the start of a longer title ("Cover Story") says so only
+    for a short item; a long one is a chapter of the book."""
+    m = _SKIP_TITLE.search(title)
+    if not m:
+        return False
+    whole = not re.search(r"\w", title[m.end():])
+    return whole or " " in m.group(1) or words < _SKIP_TITLE_MAX_WORDS
 
 
 def classify(
@@ -603,7 +709,7 @@ def classify(
 
         if landmark in _SKIP_TYPES:
             item.decision, item.reason = "skip", f"marked as {landmark} in the EPUB"
-        elif title and _SKIP_TITLE.search(title):
+        elif title and _skip_by_title(title, total_words):
             item.decision, item.reason = "skip", f"front or back matter by title ({title!r})"
         elif total_words < 600 and _SKIP_TEXT.search(all_text):
             item.decision, item.reason = "skip", "copyright or imprint page by its wording"
@@ -698,7 +804,8 @@ def ingest(
             continue
         title = _chapter_title(item, book, len(chapters) + 1)
         body = strip_running_header(
-            item.paragraphs, [book.title, item.nav_title or "", title] + item.headings
+            item.paragraphs, [book.title],
+            headings=[item.nav_title or "", title] + item.headings, cuts=item.header_removed,
         )
         while body and body[0] == SCENE_BREAK:
             body.pop(0)
@@ -753,6 +860,10 @@ def ingest(
                 "decision": it.decision,
                 "reason": it.reason,
                 "title": it.nav_title or (it.headings[0] if it.headings else None),
+                # Text taken off the top of the chapter as a repeated heading.
+                **({"header_removed": it.header_removed} if it.header_removed else {}),
+                # Tables and figures left out of the text, with their words.
+                **({"dropped": it.dropped} if it.dropped else {}),
             }
             for it in book.items
         ],
