@@ -93,6 +93,11 @@ def build_segment_timeline(seg_dir: Path, num_segments: int, sample_rate: int):
 def mix_chapter(seg_dir: Path, segments_json: Path, sfx_dir: Path, config: dict, sample_rate: int) -> np.ndarray:
     with open(segments_json, encoding="utf-8") as f:
         segments = json.load(f)
+    # audiobooker writes a plain list, audiobooker-book wraps it with its key.
+    if isinstance(segments, dict):
+        segments = segments.get("segments")
+    if not isinstance(segments, list):
+        raise ValueError(f"{segments_json} holds no segment list")
 
     num_segs = len(segments)
     print(f"Loaded {num_segs} segments from {segments_json.name}")
