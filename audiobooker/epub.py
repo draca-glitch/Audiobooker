@@ -104,6 +104,7 @@ _BREAK_CLASS = re.compile(
 _NOTE_MARK = re.compile(r" ?\[\d{1,3}\]")
 # What a page marker or a note marker holds. Anything else inside such an
 # element is text of the book and stays.
+_MARKER_MAX = 40
 _PAGE_NUMBER = re.compile(
     r"[\W_]*(?:(?:pg|page|p)\b[\W_]*)?(?:\d+|[ivxlcdm]+)?[\W_]*", re.IGNORECASE)
 # A single letter is a note mark too; an ordinal ("1st") has two.
@@ -298,7 +299,9 @@ class _TextExtractor(HTMLParser):
                 return  # text from before the element went out with its paragraphs
             at = 0
         inside = [t for t, _ in self.paragraphs[count:]] + ["".join(self._buf[at:])]
-        if all(marker.fullmatch(t.strip()) for t in inside):
+        # A marker is a few characters. The length test also keeps the patterns,
+        # which backtrack quadratically on long runs of punctuation, off long text.
+        if all(len(t.strip()) <= _MARKER_MAX and marker.fullmatch(t.strip()) for t in inside):
             del self.paragraphs[count:]
             del self._buf[at:]
 

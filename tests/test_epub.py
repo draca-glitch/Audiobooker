@@ -258,6 +258,15 @@ def test_page_marks_and_note_numbers_go_but_their_text_stays():
     assert dropped == [{"element": "table", "words": 4, "text": "Dear Ann, come home."}]
 
 
+def test_a_long_run_of_punctuation_in_a_page_marker_is_text_and_is_quick():
+    import time
+    body = "-" * 200_000 + "q"
+    start = time.monotonic()
+    paras, _ = extract_text(f'<p>Before.</p><div class="page-break">{body}</div><p>After.</p>')
+    assert time.monotonic() - start < 2
+    assert body in " ".join(paras)
+
+
 def test_a_long_chapter_is_not_front_matter_for_its_title(tmp_path):
     out = tmp_path / "book"
     long = f"<p>{BODY}</p>" * 6
