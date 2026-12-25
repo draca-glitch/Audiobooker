@@ -144,6 +144,6 @@ Each engine has its own cache suffix (`-el` for ElevenLabs, `-hy` for hybrid) so
 
 ### When the worker goes away
 
-If the worker cannot be reached, the run stops at that segment with a message, and `audiobooker-book` does not go on to the next chapter. Start the worker and run the same command again: finished segments and chapters are kept. A reference clip that changes on the worker during a run stops it too, since half a chapter in another voice is worse than a stop.
+If the worker cannot be reached or stops answering (a closed connection behind an SSH tunnel, a request that times out three times), the run stops at that segment with a message, and `audiobooker-book` does not go on to the next chapter. Start the worker and run the same command again: finished segments and chapters are kept. A reference clip that changes on the worker during a run stops it too, since half a chapter in another voice is worse than a stop.
 
 The report describes the audio in the cache. Changing `heard_as`, `tag_threshold` or `recheck_model` does not render anything again, so earlier entries stay as they were judged; `--force` on a chapter judges it afresh.

@@ -25,7 +25,7 @@ audiobooker-book book.epub --workdir work/pawn --stop-after parse # cast + parse
 
 Then read three files:
 
-- `ingest-manifest.yaml`: every item of the EPUB with the decision (chapter, part, skip) and the reason. A wrong cut is fixed with `--skip N` or `--include N` and `--reingest`.
+- `ingest-manifest.yaml`: every item of the EPUB with the decision (chapter, part, skip) and the reason. A wrong cut is fixed with `--skip N` or `--include N` and `--reingest`. An item also lists what was taken out of its text: `header_removed` (a repeated title cut from the top) and `dropped` (tables and figures, with their words).
 - `cast.yaml`: the drafted cast. Check the voices of the main characters and, above all, the `aliases`: every name one character goes by must be listed with that character, or the character gets two voices.
 - `qa-report.md`: lines per speaker for every chapter, lines with no speaker, and the speakers that are not in the cast (they get the fallback voice of their gender).
 
@@ -74,13 +74,13 @@ HE-AAC (`--aac-profile he`) needs an ffmpeg built with `libfdk_aac`. This is che
 
 ## When a chapter fails
 
-A passage the model declines, truncates or shortens is retried on the fallback model (`engine_defaults.llm.fallback_model`), then in halves. If that fails too, the chapter fails: the other chapters are still parsed and rendered, the failure is listed in `qa-report.md` and in the log, and the book is not assembled until it is fixed. Text is never left out silently.
+A passage the model declines, truncates or shortens (its answer must hold at least 97% of the passage's letters and digits, whatever the length of the passage) is retried on the fallback model (`engine_defaults.llm.fallback_model`), then in halves. If that fails too, the chapter fails: the other chapters are still parsed and rendered, the failure is listed in `qa-report.md` and in the log, and the book is not assembled until it is fixed. Text is never left out silently.
 
 ## What the ingest does with the EPUB
 
 - Chapter order is the spine of the EPUB, never the file names.
-- Cover, title page, copyright, table of contents, "also by", acknowledgements and blank separator pages are skipped.
+- Cover, title page, copyright, table of contents, "also by", acknowledgements and blank separator pages are skipped. A title that only starts with one of those words ("Cover Story") marks front matter when the item is under 600 words; a longer one is kept as a chapter.
 - Part dividers (`PART ONE - SENDARIA`) are spoken at the start of the next chapter. `--parts chapter` makes them a chapter of their own, `--parts drop` leaves them out.
-- Chapter titles come from the EPUB's navigation, else from the first heading. A book title repeated at the top of every file is removed.
-- Footnote markers, page numbers and image descriptions are dropped. An opening line set in capitals is put in normal case. A scene break becomes a line `* * *`, which is rendered as a pause (`parser.scene_break_pause`, 2.5 s).
-- Title, author, series, series number, language and cover go into `book.yaml` and from there into the tags of the M4B. The series is written to the `grouping` tag as `Series #N` and the narrator to `composer`, since the M4B container has no series tag of its own.
+- Chapter titles come from the EPUB's navigation, else from the first heading. A book title repeated at the top of every file is removed. The chapter's own heading is removed where it stands as a paragraph of its own, or runs into the first paragraph as `Chapter N` or in capitals; a chapter "Bran" that begins "Bran climbed the tower" keeps those words. Every cut is listed in `ingest-manifest.yaml`.
+- Footnote markers, page numbers and image descriptions are dropped. A page-break element or a superscript goes only when it holds a page or note mark and nothing else ("1<sup>st</sup>" stays "1st"). Tables and figures are left out and listed in `ingest-manifest.yaml`. An opening line set in capitals is put in normal case. A scene break becomes a line `* * *`, which is rendered as a pause (`parser.scene_break_pause`, 2.5 s).
+- Title, author, series, series number, language and cover go into `book.yaml` and from there into the tags of the M4B. The series is written to the `grouping` tag as `Series #N` and the narrator to `composer`, since the M4B container has no series tag of its own. `narrator` and `comment` name the engine of the latest run; values written into `book.yaml` by hand are kept.

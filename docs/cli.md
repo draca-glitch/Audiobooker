@@ -40,6 +40,7 @@ Each rendered segment is written to `<output_dir>/<hash>-segments/NNNN.wav` alon
 - Segments whose inputs still match their meta are reused as-is.
 - Segments whose inputs changed (edited prose, swapped voice in `cast.yaml`, tweaked effect chain) re-render from scratch.
 - `--force` bypasses the cache entirely.
+- A finished output file is reused as it is (`CACHED`) only when the segments, the cast file and the engine are the same as when it was written.
 
 This means you can iterate on one character's voice and only pay for that character's lines, and interrupted runs resume cheaply.
 

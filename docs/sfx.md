@@ -2,7 +2,7 @@
 
 > A separate, optional second pass that layers ambient beds and one-shot sound effects under an already-rendered audiobook.
 
-It reads the per-segment WAVs that audiobooker writes during render, plus a JSON config describing what to play where.
+It reads the per-segment WAVs that audiobooker writes during render, plus a JSON config describing what to play where. The segments file may be the one `audiobooker` writes (`out/<hash>-segments.json`) or a chapter's file from a whole-book run (`<workdir>/segments/NNN.json`, with the WAVs in `<workdir>/render/NNN`).
 
 ```bash
 audiobooker-mix-sfx \

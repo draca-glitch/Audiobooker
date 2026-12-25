@@ -92,7 +92,7 @@ That's it. The first run will:
 3. ffmpeg-concat the segments with context-aware silence gaps
 4. Re-encode to AAC in an M4B audiobook container (64k stereo, ~10-15x smaller than raw WAV)
 
-Subsequent runs of the same chapter file are cached and return instantly. Pass `--format wav` if you want raw PCM instead of M4B.
+Subsequent runs of the same chapter file with the same cast file are cached and return instantly; after a change to the cast only the segments it touches are rendered again. Pass `--format wav` if you want raw PCM instead of M4B.
 
 **Recommended approach: render one chapter at a time.** audiobooker is designed around per-chapter rendering. Each chapter gets its own M4B file, its own cached segment JSON, and its own per-segment WAVs. This means you can iterate on a single chapter (fix a pronunciation, swap a voice, re-parse after an edit) without touching the rest of the book. Once all chapters are rendered, assemble them into a single book-length M4B with chapter markers using `audiobooker-assemble`.
 

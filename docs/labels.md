@@ -12,7 +12,7 @@ audiobooker-check work/pawn                                        # validate la
 
 ## It starts by measuring the book
 
-After the ingest, `style-report.md` says how the book marks speech: the share of the words that is quoted, how many quotes carry a speech verb, how many stand alone, how many paragraphs have damaged quotation marks. The label method is refused for a book that does not mark speech with double quotation marks (dash dialogue, single quotation marks, no marks at all) or whose quoting is damaged in more than 8% of the speech paragraphs. Use `--parser api` for such a book.
+After the ingest, `style-report.md` says how the book marks speech: the share of the words that is quoted, how many quotes carry a speech verb, how many stand alone, how many paragraphs have damaged quotation marks. The label method is refused for a book that does not mark speech with double quotation marks (dash dialogue, single quotation marks, no marks at all) or whose quoting is damaged in more than 8% of the speech paragraphs. Use `--parser api` for such a book. For a book in single quotation marks or dash dialogue, api mode sends every passage to the model, narration included, since speech cannot be told from narration by its marks.
 
 ## Without any API: `--parser external`
 
